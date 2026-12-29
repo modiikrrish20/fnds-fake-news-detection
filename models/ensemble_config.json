@@ -1,11 +1,11 @@
 {
-  "version": "v5_option_a_colab",
+  "version": "v5.1_calibrated_routing",
   "en_weights": {
-    "primary_roberta_355m": 0.5,
-    "secondary_xlm_roberta_560m": 0.5
+    "primary_roberta_355m": 0.75,
+    "secondary_xlm_roberta_560m": 0.25
   },
   "multilingual_weights": {
-    "primary_roberta_355m": 0.1,
-    "secondary_xlm_roberta_560m": 0.9
+    "primary_roberta_355m": 0.0,
+    "secondary_xlm_roberta_560m": 1.0
   }
 }

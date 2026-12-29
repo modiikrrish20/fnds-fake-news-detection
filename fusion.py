@@ -45,6 +45,13 @@ WEAK_EVIDENCE_LEVELS = {"WEAK", "NONE"}
 # verdict acts as a strong 3rd signal that can override UNVERIFIED
 FORENSIC_CONFIDENCE_THRESHOLD = 0.65
 
+# Style-shortcut overfitting guardrail: when web search is WEAK/NONE/INCONCLUSIVE
+# and ML flags Fake alongside >= 2 extreme surface style flags (CAPS, !!!, clickbait),
+# discount ML-only confidence so sensationalist real news cannot trigger 98%+ Fake verdicts.
+STYLE_SHORTCUT_MIN_FLAGS = 2
+STYLE_SHORTCUT_DISCOUNT = 0.75
+STYLE_SHORTCUT_CONF_CAP = 0.75
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # STANCE ↔ LABEL MAPPING
@@ -129,6 +136,11 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
     highlights = ml_result.get("highlights", [])
     features = ml_result.get("features", {})
 
+    # Guardrail against ML stylistic/clickbait shortcut overfitting when web search cannot corroborate
+    uncorroborated_ml_conf, style_discounted = _apply_ml_style_shortcut_discount(
+        ml_label, ml_confidence, features
+    )
+
     # Compute a search confidence from stance strength + source domain credibility
     search_confidence = _compute_search_confidence(
         stance, evidence_level, supports_count, contradicts_count,
@@ -209,9 +221,15 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
 
     # ── Case 1: Search & ML agree ──
     # Require either strong/moderate search evidence OR confident ML (≥0.65) so weak
-    # satire/unreliable sources + uncertain ML never produce a <50% "agreed" verdict.
+    # satire/unreliable sources + uncertain/style-discounted ML never produce a false high-confidence verdict.
+    effective_c1_ml_conf = (
+        ml_confidence
+        if evidence_level in STRONG_EVIDENCE_LEVELS
+        else uncorroborated_ml_conf
+    )
     if _do_they_agree(stance, ml_label) and (
-        evidence_level in STRONG_EVIDENCE_LEVELS or ml_confidence >= ML_CONFIDENCE_THRESHOLD
+        evidence_level in STRONG_EVIDENCE_LEVELS
+        or (effective_c1_ml_conf is not None and effective_c1_ml_conf >= ML_CONFIDENCE_THRESHOLD)
     ):
         search_label = _search_to_label(stance)
         verdict = search_label.upper() if search_label else ml_label.upper()
@@ -221,7 +239,7 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             if evidence_level in STRONG_EVIDENCE_LEVELS
             else max(0.50, search_confidence)
         )
-        confidence = _combine_bayesian_confidence(effective_search_conf, ml_confidence)
+        confidence = _combine_bayesian_confidence(effective_search_conf, effective_c1_ml_conf)
         flag = "✅ Both search and ML agree"
         case = 1
         logger.info(
@@ -257,13 +275,21 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             )
 
     # ── Case 3: Search WEAK/NONE or non-directional (INCONCLUSIVE/MIXED) + ML confident ──
-    if (evidence_level in WEAK_EVIDENCE_LEVELS or _search_to_label(stance) is None) and ml_confidence >= ML_CONFIDENCE_THRESHOLD:
+    if (
+        (evidence_level in WEAK_EVIDENCE_LEVELS or _search_to_label(stance) is None)
+        and uncorroborated_ml_conf is not None
+        and uncorroborated_ml_conf >= ML_CONFIDENCE_THRESHOLD
+    ):
         verdict = ml_label.upper()
-        confidence = round(ml_confidence, 4)
-        flag = "🤖 ML confident, search evidence weak"
+        confidence = round(uncorroborated_ml_conf, 4)
+        flag = (
+            "🤖 ML confident (style-shortcut discounted; uncorroborated by web search)"
+            if style_discounted
+            else "🤖 ML confident, search evidence weak"
+        )
         case = 3
         logger.info(
-            f"  ⚖️ Case 3 (ML wins): {claim[:50]}... → {verdict} ({confidence:.0%})"
+            f"  ⚖️ Case 3 (ML wins{' [style-discounted]' if style_discounted else ''}): {claim[:50]}... → {verdict} ({confidence:.0%})"
         )
         return _build_verdict(
             claim, verdict, confidence, flag, case,
@@ -340,8 +366,13 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
                     )
 
     verdict = "UNVERIFIED"
-    confidence = max(search_confidence, ml_confidence) * 0.5
-    flag = "❓ Insufficient evidence from both engines"
+    fallback_ml_conf = uncorroborated_ml_conf if uncorroborated_ml_conf is not None else ml_confidence
+    confidence = max(search_confidence, fallback_ml_conf) * 0.5
+    flag = (
+        "❓ Uncorroborated sensational wording — insufficient factual evidence"
+        if style_discounted
+        else "❓ Insufficient evidence from both engines"
+    )
     case = 4
     logger.info(
         f"  ⚖️ Case 4 (uncertain): {claim[:50]}... → {verdict} ({confidence:.0%})"
@@ -422,6 +453,36 @@ def aggregate_claims(claim_verdicts: list[dict]) -> tuple[str, float]:
 # ══════════════════════════════════════════════════════════════════════════════
 # HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+def _apply_ml_style_shortcut_discount(
+    ml_label: str | None,
+    ml_confidence: float | None,
+    features: dict | None,
+) -> tuple[float | None, bool]:
+    """
+    Discount uncorroborated ML Fake confidence when >= 2 extreme surface style flags
+    (caps_flag, exclamation_flag, clickbait_flag) fire simultaneously.
+
+    Mitigates empirical style-shortcut overfitting where sensationalist true news
+    receives ~98% Fake confidence in the absence of web evidence.
+    """
+    if ml_label != "Fake" or ml_confidence is None or not isinstance(features, dict):
+        return ml_confidence, False
+
+    active_flags = (
+        int(bool(features.get("caps_flag")))
+        + int(bool(features.get("exclamation_flag")))
+        + int(bool(features.get("clickbait_flag")))
+    )
+    if active_flags < STYLE_SHORTCUT_MIN_FLAGS:
+        return ml_confidence, False
+
+    discounted = round(
+        min(STYLE_SHORTCUT_CONF_CAP, ml_confidence * STYLE_SHORTCUT_DISCOUNT),
+        4,
+    )
+    return discounted, True
 
 
 def _safe_prob(val, default: float = 0.0) -> float:

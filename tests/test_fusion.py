@@ -607,5 +607,80 @@ class TestFusionAndCredibilityAuditRegressions(unittest.TestCase):
         self.assertEqual(summary["tier_summary"], "mixed")
 
 
+class TestStyleShortcutOverfittingGuardrail(unittest.TestCase):
+    """Tests for uncorroborated ML style-shortcut confidence discounting in fusion.py."""
+
+    def test_high_conf_sensational_fake_uncorroborated_is_discounted(self):
+        """Uncorroborated ML Fake (0.985) with >=2 style flags must be discounted <= 0.75."""
+        res = fusion.fuse_claim(
+            make_search(stance="INCONCLUSIVE", evidence_level="NONE"),
+            make_ml(
+                ml_label="Fake",
+                ml_confidence=0.985,
+                features={"caps_flag": True, "exclamation_flag": True, "clickbait_flag": True},
+            ),
+        )
+        self.assertEqual(res["fusion_case"], 3)
+        self.assertEqual(res["verdict"], "FAKE")
+        self.assertLessEqual(res["confidence"], fusion.STYLE_SHORTCUT_CONF_CAP)
+        self.assertAlmostEqual(res["confidence"], round(0.985 * fusion.STYLE_SHORTCUT_DISCOUNT, 4), places=4)
+        self.assertEqual(res["ml_confidence"], 0.985)
+        self.assertIn("style-shortcut discounted", res["flag"].lower())
+
+    def test_borderline_sensational_fake_uncorroborated_routes_to_unverified(self):
+        """Moderate ML Fake (0.80) with >=2 style flags drops below 0.65 and routes to Case 4 UNVERIFIED."""
+        res = fusion.fuse_claim(
+            make_search(stance="INCONCLUSIVE", evidence_level="NONE"),
+            make_ml(
+                ml_label="Fake",
+                ml_confidence=0.80,
+                features={"caps_flag": True, "clickbait_flag": True},
+            ),
+        )
+        self.assertEqual(res["fusion_case"], 4)
+        self.assertEqual(res["verdict"], "UNVERIFIED")
+        self.assertIn("sensational", res["flag"].lower())
+
+    def test_single_style_flag_or_real_label_not_discounted(self):
+        """Only >=2 style flags on Fake trigger discounting; 1 flag or Real label stays intact."""
+        res_one = fusion.fuse_claim(
+            make_search(stance="INCONCLUSIVE", evidence_level="NONE"),
+            make_ml(ml_label="Fake", ml_confidence=0.88, features={"clickbait_flag": True}),
+        )
+        self.assertEqual(res_one["fusion_case"], 3)
+        self.assertEqual(res_one["confidence"], 0.88)
+
+        res_real = fusion.fuse_claim(
+            make_search(stance="INCONCLUSIVE", evidence_level="NONE"),
+            make_ml(
+                ml_label="Real",
+                ml_confidence=0.88,
+                features={"caps_flag": True, "exclamation_flag": True, "clickbait_flag": True},
+            ),
+        )
+        self.assertEqual(res_real["fusion_case"], 3)
+        self.assertEqual(res_real["verdict"], "REAL")
+        self.assertEqual(res_real["confidence"], 0.88)
+
+    def test_strong_web_evidence_unaffected_by_style_discount(self):
+        """STRONG search agreement stays high-confidence Case 1; STRONG SUPPORTS overrides as Case 2."""
+        style_flags = {"caps_flag": True, "exclamation_flag": True, "clickbait_flag": True}
+
+        res_c1 = fusion.fuse_claim(
+            make_search(stance="CONTRADICTS", evidence_level="STRONG", supports_count=0, contradicts_count=4),
+            make_ml(ml_label="Fake", ml_confidence=0.95, features=style_flags),
+        )
+        self.assertEqual(res_c1["fusion_case"], 1)
+        self.assertEqual(res_c1["verdict"], "FAKE")
+        self.assertGreaterEqual(res_c1["confidence"], 0.95)
+
+        res_c2 = fusion.fuse_claim(
+            make_search(stance="SUPPORTS", evidence_level="STRONG", supports_count=4, contradicts_count=0),
+            make_ml(ml_label="Fake", ml_confidence=0.985, features=style_flags),
+        )
+        self.assertEqual(res_c2["fusion_case"], 2)
+        self.assertEqual(res_c2["verdict"], "REAL")
+
+
 if __name__ == "__main__":
     unittest.main()

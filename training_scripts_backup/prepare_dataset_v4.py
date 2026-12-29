@@ -16,12 +16,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import random
 import re
 from pathlib import Path
 
-import pandas as pd
-from datasets import load_dataset
-from sklearn.model_selection import StratifiedGroupKFold
+try:
+    import pandas as pd
+except ImportError:
+    pd = None  # type: ignore[assignment]
+
+try:
+    from datasets import load_dataset
+except ImportError:
+    load_dataset = None  # type: ignore[assignment]
+
+try:
+    from sklearn.model_selection import StratifiedGroupKFold
+except ImportError:
+    StratifiedGroupKFold = None  # type: ignore[assignment]
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -32,8 +44,51 @@ _SHORTCUT_RE = re.compile(
     r"^(?:"
     r"[A-Z][A-Za-z\s.,/-]{1,35}\s*\((?:Reuters|AP|AFP|PTI|ANI|IANS|UPI|Bloomberg|CNN)\)\s*[-—–:]?\s*"
     r"|fact[\s-]*check\s*[:\-–—]?\s*(?:did)?\s*"
-    r"|(?:breaking|watch|video|exclusive)\s*[:\-–—]\s*"
+    r"|(?:breaking|watch|video|exclusive|urgent|shocking|bombshell)\s*[:\-–—]\s*"
     r")",
+    re.IGNORECASE,
+)
+
+# Inline & trailing corpus artifacts strongly skewed toward Fake or Real in WELFake/ISOT/GonzaloA
+_INLINE_ARTIFACT_RE = re.compile(
+    r"(?:"
+    r"\[(?:video|watch|audio|tweet|photos?|images?)\]"
+    r"|\((?:video|watch|audio|reuters|ap|afp|pti|ani|ians|upi|bloomberg|ap\s+photo|photo\s+by[^)]{0,60})\)"
+    r"|\b(?:featured\s+image\s+(?:via|by|credit)[^.\n]{0,80}|getty\s+images|pic\.twitter\.com/\S+)"
+    r"|\b(?:h/t|hat\s+tip)\s*:?\s*[^.\n]{1,60}"
+    r"|\bvia\s*:\s*[^.\n]{1,60}"
+    r"|\b(?:associated\s+press|agence\s+france-presse|reuters|ap\s+photo)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Indic & English fact-check debunking boilerplate (prevents XLM-RoBERTa from shortcutting on fact-checker prose)
+_INDIC_FACTCHECK_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"\b(?:boom\s*live|boom|alt\s*news|vishvas\s*news|fact[\s-]*check(?:er|ing|s)?|tag\s+facts|"
+    r"click\s+here\s+to\s+(?:view|see|read)\s+the\s+post|also\s+read|read\s+also)\b"
+    r"|बूम\s*(?:लाइव|ने\s*पाया|की\s*जांच)?|फैक्ट[\s-]*चेक|ऑल्ट\s*न्यूज़|विश्वास\s*न्यूज़|यह\s+भी\s+पढ़ें|"
+    r"पोस्ट\s+देखने\s+के\s+लिए\s+यहाँ\s+क्लिक\s+करें"
+    r"|బూమ్\s*(?:కనుగొంది|లైవ్)?|ఫాక్ట్[\s-]*చెక్|ట్యాగ్\s*ఫాక్ట్స్|"
+    r"పోస్ట్\s+చూడటానికి\s+ఇక్కడ\s+క్లిక్\s+చేయండి|కూడా\s+చదవండి|నకిలీ\s+వార్తలను\s+తనిఖీ\s+చేయండి"
+    r"|બૂમ|ફેક્ટ[\s-]*ચેક|આ\s+પણ\s+વાંચો|પોસ્ટ\s+જોવા\s+માટે\s+અહીં\s+ક્લિક\s+કરો"
+    r"|बूम\s*मराठी|फॅक्ट[\s-]*चेक|हेही\s+वाचा"
+    r")",
+    re.IGNORECASE,
+)
+
+_SENSATIONAL_PREFIXES = (
+    "BREAKING! ",
+    "SHOCKING: ",
+    "URGENT ALERT! ",
+    "UNBELIEVABLE: ",
+    "JUST IN!! ",
+    "MASSIVE UPDATE: ",
+)
+
+_CLICKBAIT_STRIP_RE = re.compile(
+    r"^(?:(?:breaking|shocking|urgent|alert|bombshell|exclusive|unbelievable|exposed|"
+    r"watch|video|just\s+in|you\s+won'?t\s+believe(?:\s+this)?)\s*[:!\-–—]+\s*)+",
     re.IGNORECASE,
 )
 
@@ -49,9 +104,134 @@ def clean_text(text: str) -> str:
     s = re.sub(r"\S+@\S+\.\S+", " ", s)
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
+    # Strip prefix wire datelines ("WASHINGTON (Reuters) - ") BEFORE stripping inline "(Reuters)"
     s = _SHORTCUT_RE.sub("", s).strip()
     s = _SHORTCUT_RE.sub("", s).strip()
+    s = _INLINE_ARTIFACT_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = _SHORTCUT_RE.sub("", s).strip()
+    s = re.sub(r"\s+([.,;:!?])", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+def clean_indic_factcheck_text(text: str) -> str:
+    """Scrub fact-check debunking publisher boilerplate from Indic samples while preserving claim prose."""
+    s = clean_text(text)
+    if not s:
+        return ""
+    s = _INDIC_FACTCHECK_BOILERPLATE_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -—–:,;|")
+    return s
+
+
+def _sensationalize_real_text(text: str, seed: int = 42) -> str:
+    """Create a style-counterfactual sensationalized variant of a Real headline/claim (label stays 0)."""
+    rng = random.Random(seed)
+    base = text.strip()
+    if not base:
+        return ""
+    words = base.split()
+    # Uppercase 1-2 content words (>4 alphabetic chars) to mimic tabloid emphasis
+    eligible = [i for i, w in enumerate(words) if len(re.sub(r"[^A-Za-z]", "", w)) >= 5]
+    if eligible:
+        k = min(2, len(eligible))
+        for idx in rng.sample(eligible, k):
+            words[idx] = words[idx].upper()
+    prefix = rng.choice(_SENSATIONAL_PREFIXES)
+    body = " ".join(words).rstrip(".!?")
+    return f"{prefix}{body}!!"
+
+
+def _neutralize_fake_text(text: str) -> str:
+    """Create a calm, neutral-style variant of a sensationalized Fake claim (label stays 1)."""
+    s = _CLICKBAIT_STRIP_RE.sub("", text.strip())
+    s = re.sub(r"!{1,}", ".", s)
+    s = re.sub(r"\.{2,}", ".", s)
+    # Convert shouting ALL-CAPS tokens (>=4 letters, excluding common acronyms <=4? keep >=5 letters) to lowercase
+    def _calm_caps(m: re.Match) -> str:
+        tok = m.group(0)
+        return tok.lower()
+    s = re.sub(r"\b[A-Z]{5,}\b", _calm_caps, s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if s and s[0].islower():
+        s = s[0].upper() + s[1:]
+    if s and s[-1] not in ".?!":
+        s = s + "."
+    return s
+
+
+def augment_style_counterfactuals(train_df, ratio: float = 0.10, seed: int = 42):
+    """
+    Train-split-only style-counterfactual augmentation (0% val/test/holdout leakage).
+
+    Adds balanced pairs of:
+      - Sensationalized English Real samples (label=0) -> breaks CAPS/!/clickbait => Fake shortcut
+      - Neutralized English Fake samples (label=1)     -> teaches calm-toned fabrication detection
+    """
+    if pd is None or train_df is None or train_df.empty or ratio <= 0:
+        return train_df
+
+    en_short_med = train_df[
+        (train_df["lang"] == "en") & (train_df["bucket"].isin(["short", "medium"]))
+    ]
+    real_pool = en_short_med[en_short_med["label"] == 0]
+    fake_pool = en_short_med[en_short_med["label"] == 1]
+
+    # Prefer sensational Fake samples when neutralizing
+    sens_fake_mask = fake_pool["text"].str.contains(
+        r"!|\b[A-Z]{5,}\b|\b(?:shocking|breaking|urgent|unbelievable|exposed|bombshell)\b",
+        case=False,
+        regex=True,
+        na=False,
+    )
+    sens_fake_pool = fake_pool[sens_fake_mask]
+    if len(sens_fake_pool) < 10:
+        sens_fake_pool = fake_pool
+
+    n_aug = min(
+        int(len(en_short_med) * ratio / 2.0),
+        len(real_pool),
+        len(sens_fake_pool),
+    )
+    if n_aug <= 0:
+        return train_df
+
+    picked_real = real_pool.sample(n_aug, random_state=seed)
+    picked_fake = sens_fake_pool.sample(n_aug, random_state=seed + 1)
+
+    aug_rows = []
+    for idx, (_, row) in enumerate(picked_real.iterrows()):
+        aug_txt = _sensationalize_real_text(str(row["text"]), seed=seed + idx)
+        if len(aug_txt.split()) >= 6:
+            aug_rows.append({
+                "text": aug_txt,
+                "label": 0,
+                "source": f"{row['source']}_style_cf",
+                "lang": "en",
+                "doc_group": row.get("doc_group", _make_doc_group(aug_txt)),
+                "bucket": length_bucket(len(aug_txt.split())),
+            })
+
+    for _, row in picked_fake.iterrows():
+        aug_txt = _neutralize_fake_text(str(row["text"]))
+        if len(aug_txt.split()) >= 6 and aug_txt != str(row["text"]).strip():
+            aug_rows.append({
+                "text": aug_txt,
+                "label": 1,
+                "source": f"{row['source']}_style_cf",
+                "lang": "en",
+                "doc_group": row.get("doc_group", _make_doc_group(aug_txt)),
+                "bucket": length_bucket(len(aug_txt.split())),
+            })
+
+    if not aug_rows:
+        return train_df
+
+    aug_df = balanced_cap(pd.DataFrame(aug_rows), max_rows=0, seed=seed)
+    if aug_df.empty:
+        return train_df
+    return pd.concat([train_df, aug_df], ignore_index=True).sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
 
 def first_sentences(text: str, max_sents: int = 2, max_words: int = 55) -> str:
@@ -250,7 +430,7 @@ def load_indian_multilingual(max_per_lang: int) -> pd.DataFrame:
         if lbl not in (0, 1):
             continue
         raw_lang = str(r.get("language") or "indic").split("_")[0].lower()
-        txt = clean_text(r.get("clean_text") or "")
+        txt = clean_indic_factcheck_text(r.get("clean_text") or "")
         if len(txt.split()) < 6:
             continue
         doc_group = _make_doc_group(txt)
@@ -345,7 +525,24 @@ def main():
         action="store_true",
         help="Include additional high-volume ISOT mirror for 50k-100k Colab GPU runs",
     )
+    parser.add_argument(
+        "--style_augment",
+        action="store_true",
+        help="Add leak-free train-only style-counterfactual augmentation (sensational Real + calm Fake)",
+    )
+    parser.add_argument(
+        "--style_augment_ratio",
+        type=float,
+        default=0.10,
+        help="Fraction of English short/medium train rows to augment with style counterfactuals",
+    )
     args = parser.parse_args()
+
+    if pd is None or load_dataset is None or StratifiedGroupKFold is None:
+        raise RuntimeError(
+            "Missing training dependencies (pandas, datasets, scikit-learn). "
+            "Install requirements-train.txt first."
+        )
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -414,6 +611,13 @@ def main():
     assert group_overlap == 0, f"Document group leakage detected: {group_overlap} overlapping groups!"
     print(f"  Verified 0 document-group overlap across train/val/test ({len(train_groups):,}/{len(val_groups):,}/{len(test_groups):,} groups)")
 
+    style_aug_added = 0
+    if args.style_augment:
+        before_aug = len(train_df)
+        train_df = augment_style_counterfactuals(train_df, ratio=args.style_augment_ratio, seed=42)
+        style_aug_added = len(train_df) - before_aug
+        print(f"  Added {style_aug_added:,} train-only style-counterfactual rows (0% val/test/holdout overlap)")
+
     export_cols = ["text", "label", "source", "lang", "bucket"]
     train_df[export_cols].reset_index(drop=True).to_csv(out_dir / "train.csv", index=False)
     val_df[export_cols].reset_index(drop=True).to_csv(out_dir / "val.csv", index=False)
@@ -449,9 +653,10 @@ def main():
             )
 
     stats = {
-        "version": "v4_length_debiased_group_split",
+        "version": "v6_anti_shortcut_group_split" if args.style_augment else "v5_anti_shortcut_group_split",
         "total_clean_rows": int(len(df)),
         "train_rows": int(len(train_df)),
+        "style_counterfactual_rows_added": int(style_aug_added),
         "val_rows": int(len(val_df)),
         "test_rows": int(len(test_df)),
         "holdout_rows": int(len(holdout_df)),

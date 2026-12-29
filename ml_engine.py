@@ -74,15 +74,31 @@ _load_lock = threading.Lock()
 _infer_lock = threading.Lock()
 
 # Lightweight Romanized Hindi / Hinglish cues for multilingual weighting
+# Tier 1: Unambiguous Romanized Hindi/Hinglish words (case-insensitive, non-English)
 _HINGLISH_CUES_RE = re.compile(
-    r"\b(?:hai|nahi|kya|kaise|aur|mein|karne|sarkar|bharat|desh|sach|jhoot|"
-    r"farzi|khabar|viral\s+video|aaj|kal|liye|hoga|raha|rahi|wale|bhi)\b",
+    r"\b(?:hai|hain|nahi|nahin|kya|kyun|kyunki|kaise|kaisa|kaisi|aur|mein|"
+    r"karne|karna|karta|karti|karte|kiya|karaya|karwaya|diya|liya|gaya|gayi|gaye|"
+    r"sarkar|sarkari|bharat|desh|sach|jhoot|jhooth|jhoota|farzi|nakli|asli|afwah|"
+    r"khabar|viral\s+video|aaj|kal|liye|hoga|hogi|honge|hota|hoti|hote|"
+    r"raha|rahi|rahe|wala|wale|wali|bhi|tha|thi|sakta|sakti|sakte|chahiye|"
+    r"paas|saath|baad|pehle|abhi|phir|bahut|bhot|bohot|zyada|sirf|bilkul|"
+    r"puri|poori|tarah|apna|apni|apne|unka|unki|unke|iska|iski|iske|"
+    r"humne|tumne|usne|inhone|unhone|bataya|bola|bolte|kaha|kahte|"
+    r"milakar|peene|khane|bhejne|jayega|jaayega|jayenge|ailan|ghoshna|"
+    r"rupaye|paise|dawa|ilaj|bimari|insaan|duniya|khatra|khatam|hamesha|"
+    r"subah|raat|paani|pani|haldi|garam|chhupayi|chhupaya|pradhanmantri|mantri|jari|jaari)\b",
     re.IGNORECASE,
+)
+
+# Tier 2: Strictly lowercase short Romanized Hindi postpositions/pronouns
+# (case-sensitive so English acronyms like NE/SE/PE/KO never false-trigger)
+_HINGLISH_PARTICLES_RE = re.compile(
+    r"\b(?:ne|ko|ke|ki|ka|se|pe|yeh|woh)\b"
 )
 
 
 def _is_multilingual_or_hinglish(text: str) -> bool:
-    """Detect Devanagari / non-Latin alphabetic scripts or strong Hinglish cues to boost XLM-RoBERTa weight."""
+    """Detect Devanagari / non-Latin alphabetic scripts or strong Hinglish cues to route to XLM-RoBERTa."""
     if not text:
         return False
     alpha_chars = [c for c in text if c.isalpha()]
@@ -90,7 +106,11 @@ def _is_multilingual_or_hinglish(text: str) -> bool:
         non_ascii_alpha = sum(1 for c in alpha_chars if ord(c) > 127)
         if (non_ascii_alpha / len(alpha_chars)) >= 0.12:
             return True
-    if len(_HINGLISH_CUES_RE.findall(text)) >= 2:
+    cue_hits = len(_HINGLISH_CUES_RE.findall(text))
+    if cue_hits >= 2:
+        return True
+    particle_hits = len(_HINGLISH_PARTICLES_RE.findall(text))
+    if (cue_hits >= 1 and particle_hits >= 2) or particle_hits >= 4:
         return True
     return False
 
@@ -664,68 +684,112 @@ def classify(text: str) -> Optional[dict]:
         ens_cfg = _load_json_safe(ENSEMBLE_CONFIG_PATH)
 
     try:
-        probs_cal, probs_raw = _infer_single_probs(model, tokenizer, text, max_len, temperature)
+        # Option A Ensemble Pooling when secondary XLM-RoBERTa-Large is loaded
+        if sec_loaded and sec_model is not None and sec_tokenizer is not None:
+            # Language-aware dynamic weighting (cached from models/ensemble_config.json at load time)
+            if _is_multilingual_or_hinglish(text):
+                mw = ens_cfg.get("multilingual_weights", {}) if isinstance(ens_cfg, dict) else {}
+                default_wp, default_ws = 0.0, 1.0
+                raw_wp = mw.get("primary_roberta_355m", default_wp)
+                raw_ws = mw.get("secondary_xlm_roberta_560m", default_ws)
+            else:
+                ew = ens_cfg.get("en_weights", {}) if isinstance(ens_cfg, dict) else {}
+                default_wp, default_ws = 0.75, 0.25
+                raw_wp = ew.get("primary_roberta_355m", default_wp)
+                raw_ws = ew.get("secondary_xlm_roberta_560m", default_ws)
 
-        # Option A Ensemble Pooling when secondary XLM-RoBERTa-Large is loaded (graceful fallback to primary on error)
-        if sec_loaded and sec_model is not None and sec_tokenizer is not None and probs_cal.shape[-1] == 2:
-            sec_cal = sec_raw = None
             try:
-                sec_cal, sec_raw = _infer_single_probs(
-                    sec_model,
-                    sec_tokenizer,
-                    text,
-                    sec_max_len,
-                    sec_temp,
-                )
-            except Exception as sec_inf_err:
-                logger.warning(f"⚠️ Secondary model inference failed; falling back to primary RoBERTa: {sec_inf_err}")
-
-            if sec_cal is not None and sec_raw is not None:
-                if sec_flip:
-                    sec_cal = sec_cal.flip(-1)
-                    sec_raw = sec_raw.flip(-1)
-
-                # Language-aware dynamic weighting (cached from models/ensemble_config.json at load time)
-                if _is_multilingual_or_hinglish(text):
-                    mw = ens_cfg.get("multilingual_weights", {}) if isinstance(ens_cfg, dict) else {}
-                    default_wp, default_ws = 0.10, 0.90
-                    raw_wp = mw.get("primary_roberta_355m", default_wp)
-                    raw_ws = mw.get("secondary_xlm_roberta_560m", default_ws)
-                else:
-                    ew = ens_cfg.get("en_weights", {}) if isinstance(ens_cfg, dict) else {}
-                    default_wp, default_ws = 0.50, 0.50
-                    raw_wp = ew.get("primary_roberta_355m", default_wp)
-                    raw_ws = ew.get("secondary_xlm_roberta_560m", default_ws)
-
-                try:
-                    w_primary = float(raw_wp)
-                    w_secondary = float(raw_ws)
-                    if not (math.isfinite(w_primary) and math.isfinite(w_secondary)) or w_primary < 0 or w_secondary < 0 or (w_primary + w_secondary) <= 0:
-                        w_primary, w_secondary = default_wp, default_ws
-                except (TypeError, ValueError):
+                w_primary = float(raw_wp)
+                w_secondary = float(raw_ws)
+                if (
+                    not (math.isfinite(w_primary) and math.isfinite(w_secondary))
+                    or w_primary < 0
+                    or w_secondary < 0
+                    or (w_primary + w_secondary) <= 0
+                ):
                     w_primary, w_secondary = default_wp, default_ws
+            except (TypeError, ValueError):
+                w_primary, w_secondary = default_wp, default_ws
 
-                w_sum = w_primary + w_secondary
-                w_primary, w_secondary = w_primary / w_sum, w_secondary / w_sum
+            w_sum = w_primary + w_secondary
+            w_primary, w_secondary = w_primary / w_sum, w_secondary / w_sum
 
-                ens_cal = w_primary * probs_cal + w_secondary * sec_cal
-                ens_raw = w_primary * probs_raw + w_secondary * sec_raw
-                ens_thresh = w_primary * opt_thresh + w_secondary * sec_thresh
+            # Zero-weight fast-path: skip primary RoBERTa completely on multilingual text (w_primary == 0)
+            # to eliminate English-only Fake bias and cut Indic inference latency ~50%.
+            if w_primary == 0.0 and w_secondary > 0.0:
+                sec_cal = sec_raw = None
+                try:
+                    sec_cal, sec_raw = _infer_single_probs(
+                        sec_model,
+                        sec_tokenizer,
+                        text,
+                        sec_max_len,
+                        sec_temp,
+                    )
+                except Exception as sec_inf_err:
+                    logger.warning(f"⚠️ Secondary model inference failed; falling back to primary RoBERTa: {sec_inf_err}")
 
-                real_idx = 1 - fake_idx
-                fake_prob = float(ens_cal[0, fake_idx].item())
-                predicted_idx = fake_idx if fake_prob >= ens_thresh else real_idx
-                label = "Fake" if predicted_idx == fake_idx else "Real"
-                confidence = float(ens_cal[0, predicted_idx].item())
-                confidence_raw = float(ens_raw[0, predicted_idx].item())
-                if not (math.isfinite(confidence) and math.isfinite(fake_prob)):
-                    return None
-                return {
-                    "label": label,
-                    "confidence": round(confidence, 4),
-                    "confidence_raw": round(confidence_raw, 4),
-                    "fake_probability": round(fake_prob, 4),
-                }
+                if sec_cal is not None and sec_raw is not None and sec_cal.shape[-1] == 2:
+                    if sec_flip:
+                        sec_cal = sec_cal.flip(-1)
+                        sec_raw = sec_raw.flip(-1)
+                    real_idx = 1 - fake_idx
+                    fake_prob = float(sec_cal[0, fake_idx].item())
+                    predicted_idx = fake_idx if fake_prob >= sec_thresh else real_idx
+                    label = "Fake" if predicted_idx == fake_idx else "Real"
+                    confidence = float(sec_cal[0, predicted_idx].item())
+                    confidence_raw = float(sec_raw[0, predicted_idx].item())
+                    if not (math.isfinite(confidence) and math.isfinite(fake_prob)):
+                        return None
+                    return {
+                        "label": label,
+                        "confidence": round(confidence, 4),
+                        "confidence_raw": round(confidence_raw, 4),
+                        "fake_probability": round(fake_prob, 4),
+                    }
+                # Secondary failed or non-binary: run primary once and drop to single-model return
+                probs_cal, probs_raw = _infer_single_probs(model, tokenizer, text, max_len, temperature)
+            else:
+                probs_cal, probs_raw = _infer_single_probs(model, tokenizer, text, max_len, temperature)
+
+                if w_secondary > 0.0 and probs_cal.shape[-1] == 2:
+                    sec_cal = sec_raw = None
+                    try:
+                        sec_cal, sec_raw = _infer_single_probs(
+                            sec_model,
+                            sec_tokenizer,
+                            text,
+                            sec_max_len,
+                            sec_temp,
+                        )
+                    except Exception as sec_inf_err:
+                        logger.warning(f"⚠️ Secondary model inference failed; falling back to primary RoBERTa: {sec_inf_err}")
+
+                    if sec_cal is not None and sec_raw is not None and sec_cal.shape[-1] == 2:
+                        if sec_flip:
+                            sec_cal = sec_cal.flip(-1)
+                            sec_raw = sec_raw.flip(-1)
+
+                        ens_cal = w_primary * probs_cal + w_secondary * sec_cal
+                        ens_raw = w_primary * probs_raw + w_secondary * sec_raw
+                        ens_thresh = w_primary * opt_thresh + w_secondary * sec_thresh
+
+                        real_idx = 1 - fake_idx
+                        fake_prob = float(ens_cal[0, fake_idx].item())
+                        predicted_idx = fake_idx if fake_prob >= ens_thresh else real_idx
+                        label = "Fake" if predicted_idx == fake_idx else "Real"
+                        confidence = float(ens_cal[0, predicted_idx].item())
+                        confidence_raw = float(ens_raw[0, predicted_idx].item())
+                        if not (math.isfinite(confidence) and math.isfinite(fake_prob)):
+                            return None
+                        return {
+                            "label": label,
+                            "confidence": round(confidence, 4),
+                            "confidence_raw": round(confidence_raw, 4),
+                            "fake_probability": round(fake_prob, 4),
+                        }
+        else:
+            probs_cal, probs_raw = _infer_single_probs(model, tokenizer, text, max_len, temperature)
 
         # Single-model calibrated prediction (primary RoBERTa-Large)
         if probs_cal.shape[-1] == 2:

@@ -490,13 +490,24 @@ class TestOptionAEnsembleAndSpeed(unittest.TestCase):
 
     def test_multilingual_and_hinglish_detection(self):
         self.assertFalse(ml_engine._is_multilingual_or_hinglish("NASA confirms Artemis II launch window."))
+        self.assertFalse(ml_engine._is_multilingual_or_hinglish("The PE firm in NE Ohio scored a KO in SE Asia."))
+        self.assertFalse(ml_engine._is_multilingual_or_hinglish("This is true per se and on par with forecasts."))
         self.assertTrue(ml_engine._is_multilingual_or_hinglish("भारत सरकार ने नई नीति की घोषणा की है"))
         self.assertTrue(ml_engine._is_multilingual_or_hinglish("Kya ye viral video sach hai ya farzi khabar hai?"))
+        self.assertTrue(
+            ml_engine._is_multilingual_or_hinglish(
+                "ISRO ne Chandrayaan-3 mission ko moon ke south pole ke paas successfully land karaya tha."
+            )
+        )
+        self.assertTrue(ml_engine._is_multilingual_or_hinglish("nasa wale bhot khatarnak hai"))
 
     def test_option_a_ensemble_language_aware_weighting(self):
         import torch
 
+        called_models = []
+
         def fake_infer(model, tokenizer, text, max_len, temp):
+            called_models.append(model)
             if model == "PRIMARY":
                 # Primary says Real (p_fake = 0.20)
                 t = torch.tensor([[0.80, 0.20]])
@@ -514,17 +525,52 @@ class TestOptionAEnsembleAndSpeed(unittest.TestCase):
             patch.object(ml_engine, "_secondary_tokenizer", "TOK2"),
             patch.object(ml_engine, "_optimal_threshold", 0.50),
             patch.object(ml_engine, "_secondary_optimal_threshold", 0.50),
+            patch.object(ml_engine, "_ensemble_config", None),
             patch.object(ml_engine, "_infer_single_probs", side_effect=fake_infer),
         ):
-            # English: 50/50 (from ensemble_config.json) -> 0.50*0.2 + 0.50*0.9 = 0.55
+            # English: 75/25 (from ensemble_config.json) -> 0.75*0.2 + 0.25*0.9 = 0.375 (Real)
+            called_models.clear()
             en_res = ml_engine.classify("The central bank released quarterly numbers.")
-            self.assertEqual(en_res["label"], "Fake")
-            self.assertAlmostEqual(en_res["fake_probability"], 0.55, places=3)
+            self.assertEqual(en_res["label"], "Real")
+            self.assertAlmostEqual(en_res["fake_probability"], 0.375, places=3)
+            self.assertEqual(called_models, ["PRIMARY", "SECONDARY"])
 
-            # Hindi: 10/90 -> 0.10*0.2 + 0.90*0.9 = 0.83 (multilingual specialist leads!)
+            # Hindi: 0/100 -> secondary-only fast-path (skips primary RoBERTa completely!)
+            called_models.clear()
             hi_res = ml_engine.classify("यह वायरल दावा पूरी तरह फर्जी है")
             self.assertEqual(hi_res["label"], "Fake")
-            self.assertAlmostEqual(hi_res["fake_probability"], 0.83, places=3)
+            self.assertAlmostEqual(hi_res["fake_probability"], 0.90, places=3)
+            self.assertEqual(called_models, ["SECONDARY"])
+
+    def test_multilingual_zero_primary_weight_falls_back_to_primary_on_secondary_error(self):
+        import torch
+
+        called_models = []
+
+        def fake_infer(model, tokenizer, text, max_len, temp):
+            called_models.append(model)
+            if model == "SECONDARY":
+                raise RuntimeError("Simulated secondary OOM")
+            t = torch.tensor([[0.80, 0.20]])
+            return t, t
+
+        with (
+            patch.object(ml_engine, "_loaded", True),
+            patch.object(ml_engine, "_secondary_loaded", True),
+            patch.object(ml_engine, "_model", "PRIMARY"),
+            patch.object(ml_engine, "_tokenizer", "TOK1"),
+            patch.object(ml_engine, "_secondary_model", "SECONDARY"),
+            patch.object(ml_engine, "_secondary_tokenizer", "TOK2"),
+            patch.object(ml_engine, "_optimal_threshold", 0.50),
+            patch.object(ml_engine, "_secondary_optimal_threshold", 0.50),
+            patch.object(ml_engine, "_ensemble_config", None),
+            patch.object(ml_engine, "_infer_single_probs", side_effect=fake_infer),
+        ):
+            res = ml_engine.classify("यह वायरल दावा पूरी तरह फर्जी है")
+            self.assertIsNotNone(res)
+            self.assertEqual(res["label"], "Real")
+            # Secondary tried once, failed, and primary ran once as fallback (no redundant retry)
+            self.assertEqual(called_models, ["SECONDARY", "PRIMARY"])
 
     def test_vision_image_resize_downscales_large_png(self):
         import base64

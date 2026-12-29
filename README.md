@@ -4,8 +4,8 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-Async%20%2B%20WebSocket-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-MPS%20%7C%20CUDA%20%7C%20CPU-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
 ![Ensemble Params](https://img.shields.io/badge/ML%20Ensemble-915.25M%20Params-6366F1?style=flat-square)
-![Holdout Accuracy](https://img.shields.io/badge/Holdout%20Accuracy-96.55%25-10B981?style=flat-square)
-![ECE Calibration](https://img.shields.io/badge/ECE-0.0195%20(Calibrated)-0EA5E9?style=flat-square)
+![Holdout Accuracy](https://img.shields.io/badge/Holdout%20Accuracy-96.75%25-10B981?style=flat-square)
+![ECE Calibration](https://img.shields.io/badge/ECE-0.0087%20(Calibrated)-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Pytest-355%20Passed%20(10%20Suites)-22C55E?style=flat-square&logo=pytest&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Hardened%20Non--Root-2496ED?style=flat-square&logo=docker&logoColor=white)
 
@@ -38,7 +38,7 @@
 | Pillar | What FNDS Delivers |
 | :--- | :--- |
 | **Multimodal Verification** | Fact-checks **plain-text claims**, **live news URLs** (Trafilatura + Playwright deep extraction), and **uploaded screenshots / images** (Vision OCR + visual manipulation forensics). |
-| **915.25M Calibrated ML Ensemble** | Dual-encoder `FacebookAI/roberta-large` (**355.36M**) + `FacebookAI/xlm-roberta-large` (**559.89M**) with language-aware weighting (`50/50` English, `10/90` Hindi / Hinglish / Indic / 100 languages) running locally at **~85 ms/claim** on Apple MPS FP16. |
+| **915.25M Calibrated ML Ensemble** | Dual-encoder `FacebookAI/roberta-large` (**355.36M**) + `FacebookAI/xlm-roberta-large` (**559.89M**) with language-aware weighting (`75/25` English, `0/100` Hindi / Hinglish / Indic / 100 languages — skipping English-only RoBERTa on Indic scripts for zero bias & ~50% lower Indic latency) running locally on Apple MPS FP16. |
 | **Real-Time Live Grounding** | Cross-checks extracted claims against DuckDuckGo, Wikipedia, and live news scraping with a **3-tier domain credibility engine** (`credibility.py`) and an **AI factual knowledge cross-check fallback** when live web results are sparse. |
 | **Bayesian Cascading Fusion** | 6-case priority decision tree (`fusion.py`) combining Search Grounding, Calibrated ML, and Visual Forensics — with an **anti-whitewashing guardrail** preventing satire or low-credibility sites from overriding ML. |
 | **Adaptive Natural-Tone Synthesis** | Replaces robotic templates with **8 contextual tone profiles** (reassuring health, visual forensics, nuanced mixed verdicts, honest unverified, multi-claim briefings, etc.) powered by fast free-tier cloud LLMs (**Groq → Gemini → OpenCode Zen**). |
@@ -99,7 +99,7 @@
 | :---: | :--- | :--- |
 | **Case 1** | Search & ML agree | High-confidence Bayesian joint reinforcement verdict (`REAL` or `FAKE`). |
 | **Case 2** | Search `STRONG`/`MODERATE` & ML disagrees | Credible live web evidence overrides static ML (subject to **anti-whitewashing guardrail**: low-credibility/satire domains are downgraded to `WEAK`). |
-| **Case 3** | Search `WEAK`/`NONE` & ML confident ($\ge 0.65$) | Calibrated ML ensemble verdict takes precedence. |
+| **Case 3** | Search `WEAK`/`NONE` & ML confident ($\ge 0.65$) | Calibrated ML ensemble verdict takes precedence (with a **style-shortcut overfitting guardrail**: uncorroborated ML `Fake` predictions firing $\ge 2$ sensationalist style flags are discounted $\times 0.75$ and capped $\le 0.75$, falling through to `UNVERIFIED` when below `0.65`). |
 | **Case 4** | Search `WEAK`/`NONE` & ML uncertain ($< 0.65$) | **4a:** High-confidence Visual Forensics ($\ge 0.65$) overrides; **4b:** Otherwise returns honest `UNVERIFIED`. |
 | **Case 5** | Search sources conflict (`MIXED`) | Returns `MIXED` with nuanced multi-perspective explanation. |
 | **Case 6** | ML engine unavailable (graceful degradation) | Search-only verdict with `0.8×` confidence penalty. |
@@ -114,7 +114,7 @@
 | :--- | :--- |
 | **Ensemble Architecture** | Dual-Encoder: `FacebookAI/roberta-large` (**355.36M**) + `FacebookAI/xlm-roberta-large` (**559.89M**) |
 | **Total Classifier Parameters** | **915.25 Million** (`24` Transformer layers, `1024` hidden dim, `16` attention heads per encoder) |
-| **Language Routing** | Dynamic weights (`models/ensemble_config.json`): `50/50` English, `10/90` Hindi / Hinglish / Devanagari / Indic |
+| **Language Routing** | Dynamic weights (`models/ensemble_config.json`, `v5.1_calibrated_routing`): `75/25` English, `0/100` Hindi / Hinglish / Devanagari / Indic (zero-weight fast-path skips primary RoBERTa on Indic text) |
 | **Task & Labels** | Binary Sequence Classification (`0 = Real`, `1 = Fake`) |
 | **Training Strategy (V5)** | Length-debiased 50/50 bucket-balanced corpus, PEFT LoRA (`r=32`, `alpha=32`, `max_len=320`, `3` epochs, native `BF16` on Colab Pro NVIDIA L4 22.5 GB) merged into zero-overhead `.safetensors` |
 | **Loss & Calibration** | Class-Weighted Cross-Entropy + Label Smoothing ($\epsilon = 0.1$) + Post-hoc L-BFGS Temperature Scaling ($T$) + Macro-F1 Threshold Sweep ($\tau^*$) |
@@ -124,19 +124,19 @@
 
 Evaluated on **`1,998` completely unseen holdout samples** (`models/holdout_eval.jsonl` — `999` Real / `999` Fake, `0` failed samples) using Apple Silicon **MPS FP16**:
 
-| Metric | Old V4 (`n = 400`) | **Active V5 Local MPS FP16 (`n = 1,998`)** | Active V5 Colab L4 BF16 (`n = 1,998`) | Improvement (V4 → V5) |
+| Metric | Old V4 (`n = 400`) | **Active V5.1 Local MPS FP16 (`n = 1,998`)** | V5.0 Local MPS FP16 (`50/50` / `10/90`) | Improvement (V4 → V5.1) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Accuracy** | `93.00%` | **`96.55%`** | `96.75%` | **+3.55%** |
-| **Macro F1** | `92.99%` | **`96.55%`** | `96.75%` | **+3.56%** |
-| **Macro Precision** | — | **`96.55%`** | — | Balanced |
-| **Fake Recall** | `90.00%` | **`96.00%`** (`959 / 999`) | `96.40%` | **+6.00%** |
-| **Real Recall** | `96.00%` | **`97.10%`** (`970 / 999`) | `97.10%` | **+1.10%** |
-| **ROC-AUC** | `0.9883` | **`0.9916`** | `0.9924` | **+0.0033** |
-| **ECE (Calibration Error)** | `0.0376` | **`0.0195`** *(lower is better)* | `0.0184` | **-48% error** |
-| **Brier Score** | `0.0450` | **`0.0279`** *(lower is better)* | `0.0258` | **-38% error** |
-| **Inference Latency** | `38.43 ms` *(256 tok)* | **`85.05 ms / claim`** *(320 tok)* | `11.83 ms / claim` | ~12 claims/sec local |
+| **Accuracy** | `93.00%` | **`96.75%`** | `96.55%` | **+3.75%** |
+| **Macro F1** | `92.99%` | **`96.75%`** | `96.55%` | **+3.76%** |
+| **Macro Precision** | — | **`96.75%`** | `96.55%` | Balanced |
+| **Fake Recall** | `90.00%` | **`96.50%`** (`964 / 999`) | `96.00%` (`959 / 999`) | **+6.50%** |
+| **Real Recall** | `96.00%` | **`97.00%`** (`969 / 999`) | `97.10%` (`970 / 999`) | **+1.00%** |
+| **ROC-AUC** | `0.9883` | **`0.9953`** | `0.9916` | **+0.0070** |
+| **ECE (Calibration Error)** | `0.0376` | **`0.0087`** *(lower is better)* | `0.0195` | **-77% error** |
+| **Brier Score** | `0.0450` | **`0.0255`** *(lower is better)* | `0.0279` | **-43% error** |
+| **Inference Latency** | `38.43 ms` *(256 tok)* | **`62.83 ms / claim`** *(320 tok)* | `85.05 ms / claim` | ~16 claims/sec local |
 
-- **Holdout Confusion Matrix (`n = 1,998`):** True Real (`TN`) = **`970`**, False Fake (`FP`) = **`29`**, False Real (`FN`) = **`40`**, True Fake (`TP`) = **`959`**.
+- **Holdout Confusion Matrix (`n = 1,998`):** True Real (`TN`) = **`969`**, False Fake (`FP`) = **`30`**, False Real (`FN`) = **`35`**, True Fake (`TP`) = **`964`**.
 
 ### Individual V5 Model Test Scores (`n = 3,000` each)
 
@@ -158,7 +158,7 @@ Evaluated on **`1,998` completely unseen holdout samples** (`models/holdout_eval
                                                ▼
                         ┌──────────────────────────────────────────────┐
                         │  Sanitization & Language/Script Detection    │
-                        │  (English: 50/50  │  Hindi/Indic: 10/90)     │
+                        │  (English: 75/25  │  Hindi/Indic: 0/100)     │
                         └─────────────┬──────────────────┬─────────────┘
                                       ▼                  ▼
                  ┌──────────────────────────────┐  ┌──────────────────────────────────┐
@@ -208,7 +208,8 @@ Engineered specifically to eliminate headline length-bias and unlock native Indi
 **Anti-Leakage & Debiasing Guarantees:**
 1. **Document-Group MD5 Deduplication (`_make_doc_group` + `StratifiedGroupKFold`):** Guarantees headline, lead, and full-article views of the same story never split across train, val, test, and holdout.
 2. **Exact 50/50 Length-Bucket Balancing:** Enforces exact 50% Real / 50% Fake balance inside every `(language_group, length_bucket)` (`short <22w`, `medium 22–64w`, `long 65+w`).
-3. **Wire Prefix Stripping:** Removes `Reuters`, `AP`, `AFP`, `PTI`, `ANI`, `Breaking:`, and `Fact-check:` prefixes so classifiers learn substance rather than dataset artifacts.
+3. **Wire & Boilerplate Scrubbing + Style-Counterfactual Augmentation (`--style_augment`):** Removes `Reuters`, `AP`, `AFP`, `PTI`, `ANI`, `[Video]`, `h/t`, `Via:`, `Getty Images`, and Indic fact-check debunking boilerplate (`BOOM`, `Fact Check`, `Tag Facts`), plus optional train-only style-counterfactual augmentation (sensationalized Real + calm Fake) so classifiers cannot shortcut on clickbait formatting.
+4. **OOD & Style-Perturbation Regression Suite (`ood_eval.py`):** Evaluates 72 zero-overlap claims across a 2×2 style-vs-veracity matrix, minimal-pair factual perturbations, and clean Hindi/Hinglish claims to catch stylistic overfitting alongside `eval.py`.
 
 ### 4.3 Loss Function & Post-Hoc Calibration
 

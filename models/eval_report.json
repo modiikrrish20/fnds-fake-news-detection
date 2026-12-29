@@ -26,24 +26,24 @@
   "metrics": {
     "samples": 1998,
     "failed_samples": 0,
-    "accuracy": 0.9655,
-    "f1_macro": 0.9655,
-    "precision_macro": 0.9655,
-    "recall_macro": 0.9655,
-    "fake_recall": 0.96,
-    "roc_auc": 0.9916,
-    "ece": 0.0195,
-    "brier_score": 0.0279,
+    "accuracy": 0.9675,
+    "f1_macro": 0.9675,
+    "precision_macro": 0.9675,
+    "recall_macro": 0.9675,
+    "fake_recall": 0.965,
+    "roc_auc": 0.9953,
+    "ece": 0.0087,
+    "brier_score": 0.0255,
     "confusion_matrix": [
       [
-        970,
-        29
+        969,
+        30
       ],
       [
-        40,
-        959
+        35,
+        964
       ]
     ],
-    "latency_ms_per_claim": 85.05
+    "latency_ms_per_claim": 62.83
   }
 }
