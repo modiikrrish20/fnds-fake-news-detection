@@ -1,0 +1,23 @@
+{
+  "accuracy": 0.9613,
+  "f1_macro": 0.9613,
+  "f1_weighted": 0.9613,
+  "precision_macro": 0.9614,
+  "recall_macro": 0.9613,
+  "fake_recall": 0.958,
+  "roc_auc": 0.9936,
+  "ece": 0.0082,
+  "confusion_matrix": [
+    [
+      1447,
+      53
+    ],
+    [
+      63,
+      1437
+    ]
+  ],
+  "test_size": 3000,
+  "temperature": 0.7441,
+  "threshold": 0.5
+}

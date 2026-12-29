@@ -1,0 +1,8 @@
+{
+  "optimal_threshold": 0.5,
+  "standard_accuracy": 0.9627,
+  "standard_f1_macro": 0.9627,
+  "optimal_accuracy": 0.9627,
+  "optimal_f1_macro": 0.9627,
+  "temperature": 0.7404
+}

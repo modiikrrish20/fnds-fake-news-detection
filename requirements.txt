@@ -1,0 +1,26 @@
+# FNDS - Hybrid Fake News Detection System Runtime Requirements (Python 3.12)
+# Security-patched minimum floors; dev/test tools live in requirements-dev.txt.
+# Core Web Framework & Server
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=13.0
+python-dotenv>=1.0.1
+python-multipart>=0.0.18
+httpx>=0.27.0
+
+# Search & Scraping
+ddgs>=9.0.0
+trafilatura>=1.12.0
+playwright>=1.50.0
+
+# LLM & AI Clients
+openai>=1.50.0
+json-repair>=0.30.0
+
+# Deep Learning & ML Engine (Option A ~915M Ensemble + Tier-5 NLI + Vision Resize)
+torch>=2.6.0
+transformers>=4.50.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+safetensors>=0.4.5
+Pillow>=10.4.0

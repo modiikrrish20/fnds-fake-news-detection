@@ -1,0 +1,15 @@
+{
+  "temperature": 0.7404,
+  "num_labels": 2,
+  "label_map": {
+    "Real": 0,
+    "Fake": 1
+  },
+  "model_name": "FacebookAI/xlm-roberta-large",
+  "max_len": 320,
+  "train_size": 28000,
+  "val_size": 3000,
+  "lora": true,
+  "train_minutes": 42.26,
+  "version": "v3_option_a"
+}

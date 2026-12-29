@@ -1,0 +1,54 @@
+name: FNDS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install PyTorch (CPU) and FNDS dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "torch>=2.6.0" --index-url https://download.pytorch.org/whl/cpu
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt -r requirements-dev.txt
+
+      - name: Syntax check Python modules
+        run: |
+          python -m compileall -q . -x 'venv|archive|\.git'
+
+      - name: Syntax check frontend JavaScript
+        run: |
+          node --check frontend/script.js
+
+      - name: Run pytest suite
+        env:
+          FNDS_DEVICE: cpu
+          GROQ_API_KEY: ""
+          GEMINI_API_KEY: ""
+          OPENCODE_ZEN_API_KEY: ""
+        run: |
+          pytest -q
+
+      - name: Audit Python dependencies (advisory)
+        continue-on-error: true
+        run: |
+          pip install --quiet pip-audit
+          pip-audit -r requirements.txt --desc off

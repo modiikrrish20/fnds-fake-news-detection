@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
+    <title>FNDS — Hybrid Intelligence & Fact-Checking Canvas</title>
+    <!-- Google Fonts: Outfit & Inter & JetBrains Mono -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" referrerpolicy="no-referrer">
+    <!-- FontAwesome 6 for Icons (SRI-verified) -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==" crossorigin="anonymous" referrerpolicy="no-referrer">
+    <!-- Modern Stylesheet -->
+    <link rel="stylesheet" href="/static/style.css?v=14">
+</head>
+<body>
+    <!-- Ambient glowing mesh orbs -->
+    <div class="blob-bg">
+        <div class="blob blob-1"></div>
+        <div class="blob blob-2"></div>
+        <div class="blob blob-3"></div>
+    </div>
+
+    <!-- Drag & Drop Viewport Overlay -->
+    <div id="dropzone-overlay" class="dropzone-overlay">
+        <div class="dropzone-content">
+            <i class="fa-solid fa-cloud-arrow-up"></i>
+            <h2>Drop Screenshot or Image Here</h2>
+            <p>Qwen-VL Vision will extract text and perform multimodal visual forensics</p>
+        </div>
+    </div>
+
+    <!-- Main Application Shell -->
+    <div class="app-container">
+        <!-- Collapsible Intelligence Sidebar -->
+        <aside id="app-sidebar" class="sidebar">
+            <div class="sidebar-header">
+                <div class="logo">
+                    <div class="logo-merged-container">
+                        <div class="logo-badge-icon">
+                            <i class="fa-solid fa-shield-halved"></i>
+                        </div>
+                        <span class="logo-text-merged">
+                            FNDS<i class="fa-solid fa-magnifying-glass logo-lens" aria-hidden="true"></i>
+                        </span>
+                    </div>
+                    <button type="button" id="sidebar-close-btn" class="sidebar-close-btn" title="Close sidebar" aria-label="Close sidebar">
+                        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                    </button>
+                </div>
+
+                <!-- New Investigation CTA -->
+                <button type="button" id="new-chat-btn" class="btn-new-chat" title="Start new investigation (⌘K / Ctrl+K)">
+                    <i class="fa-solid fa-plus" aria-hidden="true"></i>
+                    <span>New Investigation</span>
+                    <span class="key-hint">⌘K</span>
+                </button>
+            </div>
+
+            <!-- Instant Search Box -->
+            <div class="search-container">
+                <i class="fa-solid fa-magnifying-glass search-icon" aria-hidden="true"></i>
+                <input type="text" id="search-input" placeholder="Search investigations..." autocomplete="off" maxlength="200" aria-label="Search investigations">
+            </div>
+
+            <!-- Session Feed (Pinned & Recent) -->
+            <div class="sidebar-scroll">
+                <!-- Pinned Investigations Section -->
+                <div id="pinned-section" class="sessions-section" style="display: none;">
+                    <div class="section-title">
+                        <i class="fa-solid fa-thumbtack"></i> PINNED
+                    </div>
+                    <ul id="pinned-sessions-list" class="sessions-list">
+                        <!-- Dynamically populated by script.js -->
+                    </ul>
+                </div>
+
+                <!-- Regular History Section -->
+                <div class="sessions-section">
+                    <div class="section-title">
+                        <i class="fa-solid fa-clock-rotate-left"></i> RECENT HISTORY
+                    </div>
+                    <ul id="sessions-list" class="sessions-list">
+                        <!-- Dynamically populated by script.js -->
+                    </ul>
+                </div>
+            </div>
+
+            <!-- Live Model Telemetry Dock -->
+            <div class="model-status-panel">
+                <div class="status-title">
+                    <span><i class="fa-solid fa-microchip"></i> Engine Telemetry</span>
+                    <span id="model-status-indicator" class="status-indicator checking">
+                        <i class="fa-solid fa-circle"></i> Checking
+                    </span>
+                </div>
+                <div class="status-row">
+                    <span>RoBERTa Deep Model:</span>
+                    <span id="status-roberta" class="badge">Checking...</span>
+                </div>
+                <div class="status-row">
+                    <span>Active Feedback:</span>
+                    <span id="status-feedback-count" class="badge">0 / 50</span>
+                </div>
+            </div>
+
+            <!-- Sidebar Controls Footer -->
+            <div class="sidebar-footer">
+                <button id="theme-toggle" class="btn-footer-control" title="Toggle Theme">
+                    <i class="fa-solid fa-moon theme-icon-dark"></i>
+                    <i class="fa-solid fa-sun theme-icon-light"></i>
+                    <span class="theme-text">Light Mode</span>
+                </button>
+            </div>
+        </aside>
+        <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+        <!-- Central Verification Canvas -->
+        <main class="chat-area">
+            <!-- Navigation Header -->
+            <header class="chat-header">
+                <div style="display:flex; align-items:center; min-width:0; overflow:hidden; flex:1;">
+                    <button type="button" id="sidebar-toggle" class="sidebar-toggle-btn" title="Toggle Sidebar" aria-label="Toggle Sidebar">
+                        <i class="fa-solid fa-bars" aria-hidden="true"></i>
+                    </button>
+                    <div class="chat-title-info">
+                        <h2 id="current-chat-title">Hybrid Fact-Checking Canvas</h2>
+                        <p id="current-chat-subtitle">Dual-engine verification: Real-time web search grounding + calibrated RoBERTa AI</p>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Verification Messages Feed -->
+            <div id="messages-window" class="messages-window">
+                <!-- Zero-State Hero Landing -->
+                <div class="chat-landing" id="chat-landing">
+                    <div class="landing-icon">
+                        <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+                    </div>
+                    <h1>Hybrid Fact-Checking & Deep News Analysis</h1>
+                    <p>Cross-examine viral news, scientific claims, and suspicious images instantly with dual-engine consensus grounding.</p>
+                    
+                    <div class="suggestions-grid">
+                        <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="NASA confirmed a new asteroid heading towards Earth tomorrow">
+                            <h3><i class="fa-solid fa-meteor" style="color: #f43f5e;" aria-hidden="true"></i> Sensational Claim</h3>
+                            <p>"NASA confirmed a new asteroid heading towards Earth tomorrow"</p>
+                        </button>
+                        <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="https://www.reuters.com/science/">
+                            <h3><i class="fa-solid fa-link" style="color: #6366f1;" aria-hidden="true"></i> News Portal Link</h3>
+                            <p>Verify claims and factual consistency from a web article</p>
+                        </button>
+                        <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="COVID-19 vaccines have microchips inside them">
+                            <h3><i class="fa-solid fa-dna" style="color: #10b981;" aria-hidden="true"></i> Medical / Science Claim</h3>
+                            <p>"COVID-19 vaccines have microchips inside them"</p>
+                        </button>
+                        <button type="button" class="suggestion-card" data-action="trigger-upload">
+                            <h3><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Visual OCR</h3>
+                            <p>Upload a viral screenshot or photo for Qwen-VL forensics</p>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Floating Pipeline Progress Stepper -->
+            <div id="progress-container" class="progress-container" style="display: none;">
+                <div class="progress-card">
+                    <div class="progress-spinner">
+                        <i class="fa-solid fa-circle-notch fa-spin"></i>
+                    </div>
+                    <div class="progress-details">
+                        <div class="progress-header">
+                            <span id="progress-step-text">Processing analysis...</span>
+                            <span id="progress-percent">Step 1 of 6</span>
+                        </div>
+                        <div class="progress-bar-wrapper">
+                            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+                        </div>
+                        <p id="progress-message">Initializing verification pipeline...</p>
+                    </div>
+                    <button id="stop-btn" class="btn-stop" title="Stop current analysis">
+                        <i class="fa-solid fa-stop"></i> Stop
+                    </button>
+                </div>
+            </div>
+
+            <!-- Floating Command Input Dock -->
+            <footer class="chat-footer">
+                <div class="input-container">
+                    <!-- Image Preview Chip -->
+                    <div id="image-preview-container" class="image-preview-container" style="display: none;">
+                        <img id="image-preview" alt="Attachment preview">
+                        <button type="button" id="remove-image-btn" class="btn-remove-image" title="Remove attachment" aria-label="Remove attachment"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+                    </div>
+
+                    <div class="input-row">
+                        <label for="image-upload" class="btn-file-upload" title="Upload image or screenshot for visual OCR">
+                            <i class="fa-solid fa-image" aria-hidden="true"></i>
+                            <input type="file" id="image-upload" accept="image/jpeg,image/png,image/gif,image/webp" style="display: none;" aria-label="Upload image attachment">
+                        </label>
+                        <textarea id="chat-input" rows="1" placeholder="Type a claim, paste a news URL, or drag & drop an image..." aria-label="Enter a claim or URL to verify"></textarea>
+                        <button type="button" id="send-btn" class="btn-send" title="Run verification" aria-label="Run verification">
+                            <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                </div>
+                <div class="footer-info">
+                    Cascade Architecture: Real-Time Grounding + Calibrated RoBERTa + Qwen-VL Vision
+                </div>
+            </footer>
+        </main>
+    </div>
+
+    <!-- Modals -->
+    <!-- Feedback / Retraining Modal -->
+    <div id="feedback-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title" style="display: none;">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="feedback-modal-title"><i class="fa-solid fa-comments" aria-hidden="true"></i> Submit Feedback Correction</h3>
+                <button type="button" class="close-modal-btn" data-action="close-feedback-modal" title="Close modal" aria-label="Close feedback modal"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body">
+                <p>Help retrain our local FNDS RoBERTa model by submitting a verified correction.</p>
+                <form id="feedback-form">
+                    <input type="hidden" id="feedback-message-id">
+                    <input type="hidden" id="feedback-session-id">
+                    <input type="hidden" id="feedback-type" value="negative">
+
+                    <div class="form-group">
+                        <label>What is the correct factual verdict?</label>
+                        <div class="verdict-options">
+                            <label class="verdict-option-label">
+                                <input type="radio" name="corrected_verdict" value="REAL">
+                                <span class="verdict-btn verdict-real"><i class="fa-solid fa-circle-check" aria-hidden="true"></i> REAL</span>
+                            </label>
+                            <label class="verdict-option-label">
+                                <input type="radio" name="corrected_verdict" value="FAKE">
+                                <span class="verdict-btn verdict-fake"><i class="fa-solid fa-circle-xmark" aria-hidden="true"></i> FAKE</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="feedback-note">Explain the correction (links or sources increase genuineness score):</label>
+                        <textarea id="feedback-note" maxlength="1000" placeholder="Provide reputable sources or evidence links..."></textarea>
+                    </div>
+
+                    <div class="form-actions">
+                        <button type="button" class="btn btn-secondary" data-action="close-feedback-modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary">Submit Correction</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Delete Confirmation Modal -->
+    <div id="delete-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title" style="display: none;">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="delete-modal-title"><i class="fa-solid fa-triangle-exclamation" style="color: var(--v-fake);" aria-hidden="true"></i> Delete Investigation?</h3>
+                <button type="button" class="close-modal-btn" data-action="close-delete-modal" title="Close modal" aria-label="Close delete confirmation modal"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body">
+                <p>Are you sure you want to delete this investigation session? All message history, claims, and analysis logs will be permanently removed.</p>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-secondary" data-action="close-delete-modal">Cancel</button>
+                    <button type="button" id="confirm-delete-btn" class="btn btn-danger">Delete</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Notifications Container -->
+    <div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="Notifications"></div>
+
+    <script src="/static/script.js?v=15" defer></script>
+</body>
+</html>

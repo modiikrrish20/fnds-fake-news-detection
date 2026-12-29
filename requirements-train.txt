@@ -1,0 +1,10 @@
+# FNDS Optional Fine-Tuning & Evaluation Dependencies (Option A / V3)
+# Install with: pip install -r requirements-train.txt
+numpy>=1.26.0
+peft>=0.12.0
+datasets>=3.0.0
+accelerate>=0.33.0
+scikit-learn>=1.5.0
+pandas>=2.2.0
+safetensors>=0.4.5
+protobuf>=4.25.0

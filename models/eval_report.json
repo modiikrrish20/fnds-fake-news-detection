@@ -1,0 +1,49 @@
+{
+  "dataset": "models/holdout_eval.jsonl",
+  "model_info": {
+    "loaded": true,
+    "ensemble_active": true,
+    "models": [
+      {
+        "role": "primary",
+        "model_name": "roberta_fakenews",
+        "params_m": 355.36,
+        "temperature": 0.7441,
+        "threshold": 0.5
+      },
+      {
+        "role": "secondary_multilingual",
+        "model_name": "xlm_roberta_fakenews",
+        "params_m": 559.89,
+        "temperature": 0.7404,
+        "threshold": 0.5
+      }
+    ],
+    "classifier_params_m": 915.25,
+    "device": "mps",
+    "dtype": "fp16"
+  },
+  "metrics": {
+    "samples": 1998,
+    "failed_samples": 0,
+    "accuracy": 0.9655,
+    "f1_macro": 0.9655,
+    "precision_macro": 0.9655,
+    "recall_macro": 0.9655,
+    "fake_recall": 0.96,
+    "roc_auc": 0.9916,
+    "ece": 0.0195,
+    "brier_score": 0.0279,
+    "confusion_matrix": [
+      [
+        970,
+        29
+      ],
+      [
+        40,
+        959
+      ]
+    ],
+    "latency_ms_per_claim": 85.05
+  }
+}

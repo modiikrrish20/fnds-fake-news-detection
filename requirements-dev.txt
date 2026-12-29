@@ -1,0 +1,5 @@
+# FNDS - Development, Testing & Security Audit Dependencies
+# Install alongside runtime deps: pip install -r requirements.txt -r requirements-dev.txt
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+pip-audit>=2.7.0

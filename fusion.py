@@ -1,0 +1,545 @@
+"""
+fusion.py — Cascading Decision Tree for the Hybrid Fake News Detection System.
+
+Responsibilities:
+  - Fuse search grounding results (Phase 5) with ML classification (Phase 6)
+    into a single per-claim verdict using a 6-case cascading decision tree
+  - Aggregate multiple claim verdicts into a final overall verdict
+
+Input contracts:
+  search_result (from retriever.verify_claim):
+    {"claim", "stance", "evidence_level", "conclusion", "sources",
+     "source_count", "supports_count", "contradicts_count"}
+
+  ml_result (from ml_engine.analyze):
+    {"ml_label", "ml_confidence", "ml_confidence_raw", "highlights", "features"}
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import logging
+import math
+
+import credibility
+
+logger = logging.getLogger("fnds")
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+# ML confidence threshold: above this, we trust the ML prediction
+# even when search evidence is weak/none
+ML_CONFIDENCE_THRESHOLD = 0.65
+
+# Search-only mode penalty: when ML is unavailable, reduce confidence
+# since we're missing one signal
+SEARCH_ONLY_PENALTY = 0.8
+
+# Strong evidence levels that override ML disagreement
+STRONG_EVIDENCE_LEVELS = {"STRONG", "MODERATE"}
+
+# Weak evidence levels where ML takes precedence if confident
+WEAK_EVIDENCE_LEVELS = {"WEAK", "NONE"}
+
+# Forensic vision confidence threshold: above this, Qwen VL forensic
+# verdict acts as a strong 3rd signal that can override UNVERIFIED
+FORENSIC_CONFIDENCE_THRESHOLD = 0.65
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STANCE ↔ LABEL MAPPING
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _search_to_label(stance: str) -> str | None:
+    """
+    Convert search stance to a Real/Fake label for comparison with ML.
+
+    SUPPORTS → Real (sources confirm the claim is true)
+    CONTRADICTS → Fake (sources contradict the claim)
+    INCONCLUSIVE / MIXED → None (cannot determine)
+    """
+    mapping = {
+        "SUPPORTS": "Real",
+        "CONTRADICTS": "Fake",
+    }
+    return mapping.get(stance)
+
+
+def _do_they_agree(search_stance: str, ml_label: str | None) -> bool:
+    """Check if search stance and ML label point to the same conclusion."""
+    if ml_label is None:
+        return False
+    search_label = _search_to_label(search_stance)
+    if search_label is None:
+        return False
+    return search_label == ml_label
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PER-CLAIM FUSION (Cascading Decision Tree)
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | None = None) -> dict:
+    """
+    Fuse search grounding + ML classification + optional Qwen VL forensic analysis
+    for a single claim.
+
+    Cascading Decision Tree (6 cases):
+      Case 1: Search & ML agree → high confidence verdict
+      Case 2: Search STRONG + ML disagrees → search overrides
+      Case 3: Search WEAK/NONE + ML confident (≥0.65) → ML wins
+      Case 4: Search WEAK/NONE + ML uncertain (<0.65) → check forensic vision first
+              Case 4a: Forensic LIKELY_FAKE/LIKELY_REAL with high confidence → forensic overrides
+              Case 4b: No strong forensic signal → UNVERIFIED
+      Case 5: Search CONFLICTING → MIXED
+      Case 6: ML not available → search-only with penalty
+
+    Returns a verdict dict ready for the pipeline.
+    """
+    # ── Extract inputs ──
+    claim = search_result.get("claim", "")
+    stance = search_result.get("stance", "INCONCLUSIVE")
+    evidence_level = search_result.get("evidence_level", "NONE")
+    search_conclusion = search_result.get("conclusion", "")
+    sources = search_result.get("sources", [])
+    supports_count = int(search_result.get("supports_count") or 0)
+    contradicts_count = int(search_result.get("contradicts_count") or 0)
+    provided_credibility = search_result.get("source_credibility")
+    cred_summary = (
+        provided_credibility
+        if isinstance(provided_credibility, dict)
+        else (credibility.summarize_sources(sources) if sources else None)
+    )
+
+    output_credibility = cred_summary if provided_credibility is not None else None
+    if (
+        stance in ("SUPPORTS", "CONTRADICTS")
+        and evidence_level in STRONG_EVIDENCE_LEVELS
+        and cred_summary
+        and cred_summary.get("tier_summary") == "low_credibility"
+    ):
+        logger.info("  ⚠️ Credibility guardrail: downgrading low-credibility %s %s to WEAK", evidence_level, stance)
+        evidence_level = "WEAK"
+
+    ml_label = ml_result.get("ml_label")  # "Real", "Fake", or None
+    raw_ml_conf = ml_result.get("ml_confidence")  # calibrated, or None
+    ml_confidence = _safe_prob(raw_ml_conf, 0.5) if raw_ml_conf is not None else None
+    highlights = ml_result.get("highlights", [])
+    features = ml_result.get("features", {})
+
+    # Compute a search confidence from stance strength + source domain credibility
+    search_confidence = _compute_search_confidence(
+        stance, evidence_level, supports_count, contradicts_count,
+        source_credibility=cred_summary,
+    )
+
+    # ── Case 6: ML not available ──
+    if ml_label is None or ml_confidence is None:
+        search_label = _search_to_label(stance)
+        forensic_conf_c6 = (
+            _safe_prob(forensic_analysis.get("confidence"), 0.0)
+            if isinstance(forensic_analysis, dict)
+            else 0.0
+        )
+        forensic_verdict_c6 = (
+            str(forensic_analysis.get("verdict") or "UNVERIFIABLE").upper()
+            if isinstance(forensic_analysis, dict)
+            else "UNVERIFIABLE"
+        )
+        if search_label and evidence_level in STRONG_EVIDENCE_LEVELS:
+            verdict = search_label.upper()
+            confidence = search_confidence * SEARCH_ONLY_PENALTY
+            flag = "🔍 Search-only mode (ML model unavailable)"
+        elif evidence_level == "CONFLICTING":
+            verdict = "MIXED"
+            confidence = search_confidence * SEARCH_ONLY_PENALTY
+            flag = "⚖️ Conflicting evidence, ML unavailable"
+        elif (
+            forensic_conf_c6 >= FORENSIC_CONFIDENCE_THRESHOLD
+            and forensic_verdict_c6 == "LIKELY_FAKE"
+        ):
+            verdict = "FAKE"
+            confidence = round(forensic_conf_c6 * SEARCH_ONLY_PENALTY, 4)
+            flag = f"🔬 Forensic-only mode: {forensic_verdict_c6} (ML model unavailable)"
+        elif (
+            forensic_conf_c6 >= FORENSIC_CONFIDENCE_THRESHOLD
+            and forensic_verdict_c6 == "LIKELY_REAL"
+        ):
+            # Anti-whitewashing guard: visual-only LIKELY_REAL cannot override UNVERIFIED without web/ML corroboration
+            verdict = "UNVERIFIED"
+            confidence = round(min(0.50, forensic_conf_c6 * 0.5), 4)
+            flag = "🔬 Forensic advisory: LIKELY_REAL (uncorroborated — requires web or ML evidence)"
+        else:
+            verdict = "UNVERIFIED"
+            confidence = search_confidence * 0.5
+            flag = "❓ Insufficient evidence, ML unavailable"
+
+        case = 6
+        logger.info(
+            f"  ⚖️ Case 6 (ML unavailable): {claim[:50]}... → {verdict} ({confidence:.0%})"
+        )
+        return _build_verdict(
+            claim, verdict, confidence, flag, case,
+            stance, evidence_level, search_confidence,
+            ml_label, ml_confidence,
+            search_conclusion, sources, highlights, features,
+            forensic_analysis=forensic_analysis,
+            source_credibility=output_credibility,
+        )
+
+    # ── Case 5: Search evidence CONFLICTING ──
+    if evidence_level == "CONFLICTING":
+        verdict = "MIXED"
+        confidence = (search_confidence + ml_confidence) / 2
+        flag = "⚖️ Conflicting evidence from sources"
+        case = 5
+        logger.info(
+            f"  ⚖️ Case 5 (conflicting): {claim[:50]}... → {verdict} ({confidence:.0%})"
+        )
+        return _build_verdict(
+            claim, verdict, confidence, flag, case,
+            stance, evidence_level, search_confidence,
+            ml_label, ml_confidence,
+            search_conclusion, sources, highlights, features,
+            forensic_analysis=forensic_analysis,
+            source_credibility=output_credibility,
+        )
+
+    # ── Case 1: Search & ML agree ──
+    # Require either strong/moderate search evidence OR confident ML (≥0.65) so weak
+    # satire/unreliable sources + uncertain ML never produce a <50% "agreed" verdict.
+    if _do_they_agree(stance, ml_label) and (
+        evidence_level in STRONG_EVIDENCE_LEVELS or ml_confidence >= ML_CONFIDENCE_THRESHOLD
+    ):
+        search_label = _search_to_label(stance)
+        verdict = search_label.upper() if search_label else ml_label.upper()
+        # Weak agreeing evidence must not act as opposing (<0.50) Bayesian odds against ML
+        effective_search_conf = (
+            search_confidence
+            if evidence_level in STRONG_EVIDENCE_LEVELS
+            else max(0.50, search_confidence)
+        )
+        confidence = _combine_bayesian_confidence(effective_search_conf, ml_confidence)
+        flag = "✅ Both search and ML agree"
+        case = 1
+        logger.info(
+            f"  ⚖️ Case 1 (agree): {claim[:50]}... → {verdict} ({confidence:.0%})"
+        )
+        return _build_verdict(
+            claim, verdict, confidence, flag, case,
+            stance, evidence_level, search_confidence,
+            ml_label, ml_confidence,
+            search_conclusion, sources, highlights, features,
+            forensic_analysis=forensic_analysis,
+            source_credibility=output_credibility,
+        )
+
+    # ── Case 2: Search STRONG/MODERATE + ML disagrees ──
+    if evidence_level in STRONG_EVIDENCE_LEVELS:
+        search_label = _search_to_label(stance)
+        if search_label:
+            verdict = search_label.upper()
+            confidence = search_confidence
+            flag = "⚠️ Strong search evidence overrides ML"
+            case = 2
+            logger.info(
+                f"  ⚖️ Case 2 (search overrides): {claim[:50]}... → {verdict} ({confidence:.0%})"
+            )
+            return _build_verdict(
+                claim, verdict, confidence, flag, case,
+                stance, evidence_level, search_confidence,
+                ml_label, ml_confidence,
+                search_conclusion, sources, highlights, features,
+                forensic_analysis=forensic_analysis,
+                source_credibility=output_credibility,
+            )
+
+    # ── Case 3: Search WEAK/NONE or non-directional (INCONCLUSIVE/MIXED) + ML confident ──
+    if (evidence_level in WEAK_EVIDENCE_LEVELS or _search_to_label(stance) is None) and ml_confidence >= ML_CONFIDENCE_THRESHOLD:
+        verdict = ml_label.upper()
+        confidence = round(ml_confidence, 4)
+        flag = "🤖 ML confident, search evidence weak"
+        case = 3
+        logger.info(
+            f"  ⚖️ Case 3 (ML wins): {claim[:50]}... → {verdict} ({confidence:.0%})"
+        )
+        return _build_verdict(
+            claim, verdict, confidence, flag, case,
+            stance, evidence_level, search_confidence,
+            ml_label, ml_confidence,
+            search_conclusion, sources, highlights, features,
+            forensic_analysis=forensic_analysis,
+            source_credibility=output_credibility,
+        )
+
+    # ── Case 4: Search WEAK/NONE + ML uncertain ──
+    # Before falling to UNVERIFIED, check if Qwen VL forensic analysis provides a strong signal
+    if forensic_analysis and isinstance(forensic_analysis, dict):
+        forensic_verdict = str(forensic_analysis.get("verdict") or "UNVERIFIABLE").upper()
+        forensic_conf = _safe_prob(forensic_analysis.get("confidence"), 0.0)
+
+        if forensic_conf >= FORENSIC_CONFIDENCE_THRESHOLD:
+            if forensic_verdict == "LIKELY_FAKE":
+                verdict = "FAKE"
+                if ml_label == "Fake" and ml_confidence is not None:
+                    confidence = _combine_bayesian_confidence(forensic_conf, ml_confidence)
+                elif ml_label == "Real" and ml_confidence is not None:
+                    confidence = _combine_bayesian_confidence(forensic_conf, 1.0 - ml_confidence)
+                else:
+                    confidence = round(min(0.98, forensic_conf), 4)
+                flag = "🔬 Qwen VL forensic analysis: LIKELY_FAKE (visual evidence overrides)"
+                case = 4
+                logger.info(
+                    f"  ⚖️ Case 4a (forensic overrides → FAKE): {claim[:50]}... → {verdict} ({confidence:.0%})"
+                )
+                return _build_verdict(
+                    claim, verdict, confidence, flag, case,
+                    stance, evidence_level, search_confidence,
+                    ml_label, ml_confidence,
+                    search_conclusion, sources, highlights, features,
+                    forensic_analysis=forensic_analysis,
+                    source_credibility=output_credibility,
+                )
+            elif forensic_verdict == "LIKELY_REAL":
+                # Anti-whitewashing guard: only emit REAL when ML also leans Real (capped <= 0.75)
+                if ml_label == "Real" and ml_confidence is not None:
+                    verdict = "REAL"
+                    confidence = round(min(0.75, _combine_bayesian_confidence(forensic_conf * 0.85, ml_confidence)), 4)
+                    flag = "🔬 Visual forensic + ML Real agreement (capped without web corroboration)"
+                    case = 4
+                    logger.info(
+                        f"  ⚖️ Case 4a (forensic+ML agree → REAL): {claim[:50]}... → {verdict} ({confidence:.0%})"
+                    )
+                    return _build_verdict(
+                        claim, verdict, confidence, flag, case,
+                        stance, evidence_level, search_confidence,
+                        ml_label, ml_confidence,
+                        search_conclusion, sources, highlights, features,
+                        forensic_analysis=forensic_analysis,
+                        source_credibility=output_credibility,
+                    )
+            elif forensic_verdict == "SUSPICIOUS":
+                # SUSPICIOUS + ML fake → push toward FAKE
+                if ml_label == "Fake" and ml_confidence is not None:
+                    verdict = "FAKE"
+                    confidence = _combine_bayesian_confidence(forensic_conf * 0.9, ml_confidence)
+                    flag = "🔬 Qwen VL: SUSPICIOUS + ML Fake signal → FAKE"
+                    case = 4
+                    logger.info(
+                        f"  ⚖️ Case 4a (suspicious+ML): {claim[:50]}... → {verdict} ({confidence:.0%})"
+                    )
+                    return _build_verdict(
+                        claim, verdict, confidence, flag, case,
+                        stance, evidence_level, search_confidence,
+                        ml_label, ml_confidence,
+                        search_conclusion, sources, highlights, features,
+                        forensic_analysis=forensic_analysis,
+                        source_credibility=output_credibility,
+                    )
+
+    verdict = "UNVERIFIED"
+    confidence = max(search_confidence, ml_confidence) * 0.5
+    flag = "❓ Insufficient evidence from both engines"
+    case = 4
+    logger.info(
+        f"  ⚖️ Case 4 (uncertain): {claim[:50]}... → {verdict} ({confidence:.0%})"
+    )
+    return _build_verdict(
+        claim, verdict, confidence, flag, case,
+        stance, evidence_level, search_confidence,
+        ml_label, ml_confidence,
+        search_conclusion, sources, highlights, features,
+        forensic_analysis=forensic_analysis,
+        source_credibility=provided_credibility,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AGGREGATE CLAIMS
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def aggregate_claims(claim_verdicts: list[dict]) -> tuple[str, float]:
+    """
+    Aggregate multiple per-claim verdicts into a final overall verdict.
+
+    Rules:
+      - Single claim → passthrough
+      - All same verdict → unanimous
+      - Mix of REAL + FAKE → MIXED
+      - MIXED alongside substantive claims (if MIXED >= substantive majority) → MIXED
+      - Substantive claims + UNVERIFIED → substantive verdict wins (unpenalized)
+
+    Returns (final_verdict, final_confidence).
+    """
+    if not claim_verdicts:
+        return "UNVERIFIED", 0.0
+
+    # Single claim passthrough (None/NaN-safe)
+    if len(claim_verdicts) == 1:
+        safe_c = _safe_prob(claim_verdicts[0].get("confidence"), 0.0)
+        return (claim_verdicts[0].get("verdict") or "UNVERIFIED"), round(safe_c, 4)
+
+    # Collect verdicts
+    verdicts = [(cv.get("verdict") or "UNVERIFIED") for cv in claim_verdicts]
+    confidences = [_safe_prob(cv.get("confidence"), 0.0) for cv in claim_verdicts]
+    avg_confidence = round(sum(confidences) / len(confidences), 4) if confidences else 0.0
+
+    verdict_set = set(verdicts)
+
+    # All unanimous
+    if len(verdict_set) == 1:
+        return verdicts[0], avg_confidence
+
+    # Mix of REAL + FAKE (with or without others)
+    if "REAL" in verdict_set and "FAKE" in verdict_set:
+        return "MIXED", avg_confidence
+
+    # Count occurrences for majority vote
+    counts = Counter(verdicts)
+
+    substantive = {k: v for k, v in counts.items() if k in ("REAL", "FAKE")}
+
+    # Do not let a minority substantive claim erase equal/majority MIXED claims
+    if "MIXED" in counts and (not substantive or counts["MIXED"] >= max(substantive.values())):
+        return "MIXED", avg_confidence
+
+    if substantive:
+        winner = max(substantive, key=lambda k: substantive[k])
+        winner_confs = [
+            _safe_prob(cv.get("confidence"), 0.0)
+            for cv in claim_verdicts
+            if cv.get("verdict") == winner
+        ]
+        substantive_conf = sum(winner_confs) / len(winner_confs) if winner_confs else avg_confidence
+        return winner, round(substantive_conf, 4)
+
+    return "UNVERIFIED", avg_confidence
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _safe_prob(val, default: float = 0.0) -> float:
+    """Safely coerce an untrusted numeric value into a finite probability in [0.0, 1.0]."""
+    if val is None:
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(0.0, min(1.0, num))
+
+
+def _combine_bayesian_confidence(p1: float, p2: float, max_cap: float = 0.98) -> float:
+    """
+    Combine two independent probability signals under a uniform prior using
+    Bayes' rule (odds pooling): P(H|E1,E2) = p1*p2 / (p1*p2 + (1-p1)*(1-p2)).
+
+    Unlike Noisy-OR, an uninformative 0.50 second signal produces zero inflation,
+    and a disagreeing signal (<0.50) reduces rather than inflates confidence.
+    """
+    try:
+        fp1 = float(p1)
+        fp2 = float(p2)
+    except (TypeError, ValueError):
+        return 0.5
+    if not (math.isfinite(fp1) and math.isfinite(fp2)):
+        return 0.5
+    a = max(0.01, min(0.99, fp1))
+    b = max(0.01, min(0.99, fp2))
+    denom = (a * b) + ((1.0 - a) * (1.0 - b))
+    posterior = (a * b) / denom if denom > 0 else 0.5
+    return round(min(max_cap, max(0.0, posterior)), 4)
+
+
+def _compute_search_confidence(
+    stance: str,
+    evidence_level: str,
+    supports_count: int,
+    contradicts_count: int,
+    source_credibility: dict | None = None,
+) -> float:
+    """
+    Compute a confidence score for the search results based on stance
+    strength, evidence level, and optional source-domain credibility.
+    """
+    # Base confidence from evidence level
+    level_scores = {
+        "STRONG": 0.94,
+        "MODERATE": 0.82,
+        "WEAK": 0.45,
+        "NONE": 0.20,
+        "CONFLICTING": 0.50,
+    }
+    base = level_scores.get(evidence_level, 0.30)
+    if stance == "INCONCLUSIVE" and supports_count == 0 and contradicts_count == 0:
+        base = min(base, 0.45)
+
+    # Boost for clear stance aligned with matching source count
+    if stance in ("SUPPORTS", "CONTRADICTS"):
+        total = supports_count + contradicts_count
+        if total > 0:
+            dominant = supports_count if stance == "SUPPORTS" else contradicts_count
+            agreement_ratio = dominant / total
+            # Scale: 0.6 agreement = no boost, 1.0 = full boost
+            boost = max(0, (agreement_ratio - 0.6)) * 0.25
+            base = min(0.98, base + boost)
+
+    # Modest domain-credibility adjustment (neutral for unknown/mainstream domains)
+    if isinstance(source_credibility, dict):
+        tier_summary = source_credibility.get("tier_summary")
+        if tier_summary == "authoritative" and stance in ("SUPPORTS", "CONTRADICTS"):
+            base = min(0.98, base + 0.03)
+        elif tier_summary == "low_credibility":
+            base = max(0.15, base - 0.20)
+
+    return round(base, 3)
+
+
+def _build_verdict(
+    claim: str,
+    verdict: str,
+    confidence: float,
+    flag: str,
+    case: int,
+    search_stance: str,
+    search_evidence_level: str,
+    search_confidence: float,
+    ml_label: str | None,
+    ml_confidence: float | None,
+    conclusion: str,
+    sources: list,
+    highlights: list,
+    features: dict,
+    forensic_analysis: dict | None = None,
+    source_credibility: dict | None = None,
+) -> dict:
+    """Build the standardized verdict dict for the pipeline."""
+    result = {
+        "claim": claim,
+        "verdict": verdict,
+        "confidence": round(confidence, 4),
+        "flag": flag,
+        "fusion_case": case,
+        "search_stance": search_stance,
+        "search_evidence_level": search_evidence_level,
+        "search_confidence": round(search_confidence, 4),
+        "ml_label": ml_label,
+        "ml_confidence": round(ml_confidence, 4) if ml_confidence is not None else None,
+        "conclusion": conclusion,
+        "sources": sources,
+        "highlights": highlights,
+        "features": features,
+    }
+    if forensic_analysis is not None:
+        result["forensic_analysis"] = forensic_analysis
+    if source_credibility is not None:
+        result["source_credibility"] = source_credibility
+    return result

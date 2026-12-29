@@ -1,0 +1,100 @@
+# ── Secrets, API Keys & Private Credentials ──────────────────────────────────
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*secret*
+*credentials*
+service-account*.json
+.netrc
+.npmrc
+.pypirc
+id_rsa*
+id_ed25519*
+
+# ── Virtual Environments (including symlinks) ────────────────────────────────
+venv
+venv/
+.venv
+.venv/
+.venv-win
+.venv-win/
+
+# ── Python Caches, Coverage & Logs ───────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.cache/
+hf_cache/
+.ipynb_checkpoints/
+*.log
+logs/
+*.pid
+tmp/
+temp/
+
+# ── Runtime Databases, WAL Sidecars & Dumps ──────────────────────────────────
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+*.sql
+*.dump
+
+# ── Large ML Weights, Datasets, Archives & Training Artifacts ────────────────
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.ckpt
+*.gguf
+*.h5
+models/**/*.model
+models/**/tokenizer.json
+models/backup/
+models/retrain_log.json
+models/holdout_eval.jsonl
+training_scripts_backup/data/
+training_scripts_backup/checkpoints/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# ── Runtime User Data & Generated Assets ─────────────────────────────────────
+uploads/
+exports/
+
+# ── Archived / Segregated Legacy Folders ─────────────────────────────────────
+archive/
+
+# ── OS, Editor Backups & Local IDE Settings ──────────────────────────────────
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.bak
+*.orig
+*.swp
+*.swo
+*~
+
+# ── Local Reports & Presentations ────────────────────────────────────────────
+FNDS_Mentor_Report.docx
+FNDS_Presentation.pptx
