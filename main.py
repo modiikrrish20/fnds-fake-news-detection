@@ -21,6 +21,7 @@ if sys.platform == 'win32' and sys.version_info < (3, 14):
 
 import hmac
 import io
+import math
 import re
 import json
 import os
@@ -57,25 +58,64 @@ import retrain
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-HOST = os.getenv("HOST", "127.0.0.1").strip() or "127.0.0.1"
-PORT = int(os.getenv("PORT", "8000"))
+def _env_int(name: str, default: int, min_val: int = 1) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_val else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, min_val: float = 0.0, max_val: float | None = None) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val < min_val:
+            return default
+        if max_val is not None and val > max_val:
+            return default
+        return val
+    except ValueError:
+        return default
+
+
+HOST = (os.getenv("HOST") or "127.0.0.1").strip() or "127.0.0.1"
+PORT = _env_int("PORT", 8000, min_val=1)
 ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").strip().lower() in ("1", "true", "yes")
-MAX_REQUESTS_PER_MINUTE = int(os.getenv("MAX_REQUESTS_PER_MINUTE", "10"))
-REST_SESSIONS_RPM = int(os.getenv("REST_SESSIONS_RPM", "120"))
-REST_UPLOAD_RPM = int(os.getenv("REST_UPLOAD_RPM", "60"))
-REST_FEEDBACK_RPM = int(os.getenv("REST_FEEDBACK_RPM", "120"))
-REST_RETRAIN_RPM = int(os.getenv("REST_RETRAIN_RPM", "10"))
-WS_FRAMES_RPM = int(os.getenv("WS_FRAMES_RPM", "120"))
-MAX_WS_PAYLOAD_BYTES = int(os.getenv("MAX_WS_PAYLOAD_BYTES", "65536"))
-MAX_WS_CONNECTIONS_PER_SESSION = int(os.getenv("MAX_WS_CONNECTIONS_PER_SESSION", "5"))
-MAX_WS_TOTAL_CONNECTIONS = int(os.getenv("MAX_WS_TOTAL_CONNECTIONS", "100"))
+MAX_REQUESTS_PER_MINUTE = _env_int("MAX_REQUESTS_PER_MINUTE", 10, min_val=1)
+REST_SESSIONS_RPM = _env_int("REST_SESSIONS_RPM", 120, min_val=1)
+REST_UPLOAD_RPM = _env_int("REST_UPLOAD_RPM", 60, min_val=1)
+REST_FEEDBACK_RPM = _env_int("REST_FEEDBACK_RPM", 120, min_val=1)
+REST_RETRAIN_RPM = _env_int("REST_RETRAIN_RPM", 10, min_val=1)
+REST_READ_RPM = _env_int("REST_READ_RPM", 120, min_val=1)
+REST_EXPORT_RPM = _env_int("REST_EXPORT_RPM", 60, min_val=1)
+WS_FRAMES_RPM = _env_int("WS_FRAMES_RPM", 120, min_val=1)
+MAX_WS_PAYLOAD_BYTES = _env_int("MAX_WS_PAYLOAD_BYTES", 65536, min_val=1024)
+MAX_WS_CONNECTIONS_PER_SESSION = _env_int("MAX_WS_CONNECTIONS_PER_SESSION", 5, min_val=1)
+MAX_WS_CONNECTIONS_PER_IP = _env_int("MAX_WS_CONNECTIONS_PER_IP", 15, min_val=1)
+MAX_WS_TOTAL_CONNECTIONS = _env_int("MAX_WS_TOTAL_CONNECTIONS", 100, min_val=1)
+MAX_UPLOAD_REQUEST_BYTES = 12 * 1024 * 1024  # 12 MB pre-multipart ceiling (10 MB file + headers)
 MAX_IMAGE_PIXELS = 25_000_000
 MAX_IMAGE_DIMENSION = 5000
-RETRAIN_THRESHOLD = int(os.getenv("RETRAIN_THRESHOLD", "50"))
-RETRAIN_MIN_GENUINENESS = float(os.getenv("RETRAIN_MIN_GENUINENESS", "0.5"))
+RETRAIN_THRESHOLD = _env_int("RETRAIN_THRESHOLD", 50, min_val=1)
+RETRAIN_MIN_GENUINENESS = _env_float("RETRAIN_MIN_GENUINENESS", 0.5, min_val=0.0, max_val=1.0)
 _TRUSTED_PROXY_IPS = frozenset(
     ip.strip() for ip in os.getenv("TRUSTED_PROXY_IPS", "").split(",") if ip.strip()
 )
+_PILLOW_SEMAPHORE = asyncio.Semaphore(4)
+
+
+def _playwright_launch_args() -> list[str]:
+    """Docker-safe Chromium launch flags (sandbox stays enabled unless explicitly opted out)."""
+    args = ["--disable-dev-shm-usage"]
+    if os.getenv("FNDS_PLAYWRIGHT_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        args.append("--no-sandbox")
+    return args
 
 
 def _is_auto_retrain_enabled() -> bool:
@@ -126,9 +166,15 @@ def _verify_admin_auth(request: Request) -> None:
             status_code=403,
             detail="ADMIN_API_KEY must be configured when HOST is non-loopback.",
         )
+    if _TRUSTED_PROXY_IPS:
+        raise HTTPException(
+            status_code=403,
+            detail="ADMIN_API_KEY must be configured when TRUSTED_PROXY_IPS is set.",
+        )
+    direct_peer = getattr(getattr(request, "client", None), "host", None) or "unknown"
     client_ip = _get_client_ip(request)
-    # Starlette TestClient uses client.host == "testclient" in local unit tests
-    if client_ip != "testclient" and not _is_loopback_host(client_ip):
+    # Starlette TestClient uses direct socket peer == "testclient" in local unit tests
+    if direct_peer != "testclient" and not _is_loopback_host(client_ip):
         raise HTTPException(
             status_code=403,
             detail="Admin endpoint restricted to loopback clients unless ADMIN_API_KEY is configured.",
@@ -136,12 +182,17 @@ def _verify_admin_auth(request: Request) -> None:
 
 
 def _get_client_ip(conn) -> str:
-    """Extract client IP safely; only honor X-Forwarded-For from explicitly trusted proxy IPs."""
+    """Extract client IP safely; walk X-Forwarded-For right-to-left skipping only trusted proxy IPs."""
     peer = getattr(getattr(conn, "client", None), "host", None) or "unknown"
     if peer in _TRUSTED_PROXY_IPS:
         xff = (conn.headers.get("x-forwarded-for") or "").strip()
         if xff:
-            return xff.split(",", 1)[0].strip() or peer
+            hops = [h.strip() for h in xff.split(",") if h.strip()]
+            for hop in reversed(hops):
+                if hop not in _TRUSTED_PROXY_IPS:
+                    return hop
+            if hops:
+                return hops[0]
     return peer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -193,7 +244,7 @@ async def _get_browser():
         if playwright_instance is None:
             return None
         try:
-            browser = await playwright_instance.chromium.launch(headless=True)
+            browser = await playwright_instance.chromium.launch(headless=True, args=_playwright_launch_args())
             logger.info("✅ Playwright browser relaunched successfully")
             return browser
         except Exception as e:
@@ -241,6 +292,8 @@ class _PipelineState:
         self.session_progress: dict[str, dict] = {}
         self._ws_sockets: dict[str, dict[str, WebSocket]] = {}
         self._ws_conns: dict[str, set[str]] = {}
+        self._ws_ip_conns: dict[str, set[str]] = {}
+        self._ws_conn_ip: dict[str, str] = {}
 
     def _prune_stale_rate_keys_locked(self, now: float, max_keys: int = 1000) -> None:
         if len(self.rate_limits) <= max_keys:
@@ -248,11 +301,14 @@ class _PipelineState:
         stale = [k for k, ts in self.rate_limits.items() if not ts or (now - ts[-1]) > 120.0]
         for k in stale:
             self.rate_limits.pop(k, None)
-        # Hard cap: evict oldest keys if still above cap
+        # Hard cap: evict least-active / oldest entries first so saturated/blocked buckets aren't evicted
         if len(self.rate_limits) > max_keys:
             overflow = len(self.rate_limits) - max_keys
-            oldest = sorted(self.rate_limits.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:overflow]
-            for k, _ in oldest:
+            evict_candidates = sorted(
+                self.rate_limits.items(),
+                key=lambda kv: (len(kv[1]), kv[1][-1] if kv[1] else 0.0),
+            )[:overflow]
+            for k, _ in evict_candidates:
                 self.rate_limits.pop(k, None)
 
     def get_rate_timestamps(self, key: str) -> list[float]:
@@ -345,7 +401,20 @@ class _PipelineState:
         with self._lock:
             if task is None or self.pipeline_tasks.get(session_id) is task:
                 self.pipeline_tasks.pop(session_id, None)
+                self.cancel_events.pop(session_id, None)
+
+    def release_pipeline_if_owner(self, session_id: str, task: asyncio.Task | None) -> bool:
+        """Release pipeline state ONLY if this task still owns the session (prevents stale finally clobber)."""
+        with self._lock:
+            owner = self.pipeline_tasks.get(session_id)
+            if owner is not None and task is not None and owner is not task:
+                return False
+            self.pipeline_tasks.pop(session_id, None)
             self.cancel_events.pop(session_id, None)
+            self.active_pipelines.pop(session_id, None)
+            self.cancel_flags.pop(session_id, None)
+            self.session_progress.pop(session_id, None)
+            return True
 
     def cancel_session_pipeline(self, session_id: str) -> bool:
         """Mark session cancelled and immediately interrupt any running asyncio pipeline task."""
@@ -407,8 +476,16 @@ class _PipelineState:
             conns = getattr(self, "_ws_conns", {})
             return len(conns.get(session_id, ()))
 
-    def try_add_connection(self, session_id: str, conn_id: str, max_total: int, max_per_session: int) -> bool:
-        """Atomically check global + per-session WS caps and register a connection."""
+    def try_add_connection(
+        self,
+        session_id: str,
+        conn_id: str,
+        max_total: int,
+        max_per_session: int,
+        client_ip: str | None = None,
+        max_per_ip: int | None = None,
+    ) -> bool:
+        """Atomically check global + per-session + per-IP WS caps and register a connection."""
         with self._lock:
             conns = getattr(self, "_ws_conns", None)
             if conns is None:
@@ -417,6 +494,11 @@ class _PipelineState:
             total = sum(len(v) for v in conns.values())
             if total >= max_total or len(conns.get(session_id, ())) >= max_per_session:
                 return False
+            if client_ip and max_per_ip is not None and max_per_ip > 0:
+                if len(self._ws_ip_conns.get(client_ip, ())) >= max_per_ip:
+                    return False
+                self._ws_ip_conns.setdefault(client_ip, set()).add(conn_id)
+                self._ws_conn_ip[conn_id] = client_ip
             conns.setdefault(session_id, set()).add(conn_id)
             return True
 
@@ -427,6 +509,11 @@ class _PipelineState:
                 sock_map.pop(conn_id, None)
                 if not sock_map:
                     self._ws_sockets.pop(session_id, None)
+            ip = self._ws_conn_ip.pop(conn_id, None)
+            if ip and ip in self._ws_ip_conns:
+                self._ws_ip_conns[ip].discard(conn_id)
+                if not self._ws_ip_conns[ip]:
+                    self._ws_ip_conns.pop(ip, None)
             conns = getattr(self, "_ws_conns", {})
             if session_id in conns:
                 conns[session_id].discard(conn_id)
@@ -448,7 +535,13 @@ class _PipelineState:
             sock_map = self._ws_sockets.pop(session_id, None) or {}
             self.rate_limits.pop(session_id, None)
             self.rate_limits.pop(f"feedback_{session_id}", None)
-            self._ws_conns.pop(session_id, None)
+            removed_conns = self._ws_conns.pop(session_id, None) or set()
+            for cid in removed_conns:
+                ip = self._ws_conn_ip.pop(cid, None)
+                if ip and ip in self._ws_ip_conns:
+                    self._ws_ip_conns[ip].discard(cid)
+                    if not self._ws_ip_conns[ip]:
+                        self._ws_ip_conns.pop(ip, None)
         if ev is not None:
             ev.set()
         return list(sock_map.values())
@@ -501,7 +594,7 @@ async def lifespan(app: FastAPI):
     try:
         from playwright.async_api import async_playwright
         playwright_instance = await async_playwright().start()
-        browser = await playwright_instance.chromium.launch(headless=True)
+        browser = await playwright_instance.chromium.launch(headless=True, args=_playwright_launch_args())
         logger.info("✅ Playwright browser launched (JS-heavy URL support enabled)")
     except ImportError:
         logger.warning("⚠️  Playwright not installed — run: playwright install chromium")
@@ -521,10 +614,23 @@ async def lifespan(app: FastAPI):
     database.init_db()
     logger.info("✅ Database initialized")
 
-    # Garbage-collect abandoned orphan uploads older than 24h
+    # Garbage-collect abandoned orphan uploads on startup and periodically every 6h
     orphans_removed = _cleanup_orphan_uploads(max_age_seconds=86400.0)
     if orphans_removed:
         logger.info(f"🧹 Cleaned {orphans_removed} orphaned upload file(s) on startup")
+
+    async def _periodic_cleanup_loop():
+        while True:
+            await asyncio.sleep(6 * 3600)
+            try:
+                n_orphans = await asyncio.to_thread(_cleanup_orphan_uploads, 86400.0)
+                n_cache = await asyncio.to_thread(cache.clear_expired)
+                if n_orphans or n_cache:
+                    logger.info(f"🧹 Periodic cleanup: {n_orphans} orphan upload(s), {n_cache} expired cache row(s)")
+            except Exception as exc:
+                logger.debug(f"Periodic cleanup skipped: {exc}")
+
+    cleanup_task = asyncio.create_task(_periodic_cleanup_loop())
 
     # Clear expired cache entries on startup
     cleared_cache = cache.clear_expired()
@@ -546,6 +652,12 @@ async def lifespan(app: FastAPI):
 
     # ── SHUTDOWN ──
     logger.info("🔴 Shutting down...")
+    cleanup_task.cancel()
+    try:
+        await cleanup_task
+    except asyncio.CancelledError:
+        pass
+    await retriever.close_http_client()
     if browser is not None:
         try:
             await browser.close()
@@ -574,11 +686,26 @@ app = FastAPI(
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
 )
 
-# [Fix #4] CORS — derive default origins from configured PORT instead of hardcoding :8000
-_DEFAULT_CORS_ORIGINS = f"http://localhost:{PORT},http://127.0.0.1:{PORT}"
+# [Fix #4] CORS — derive default origins from configured PORT (including IPv6 loopback)
+_DEFAULT_CORS_ORIGINS = f"http://localhost:{PORT},http://127.0.0.1:{PORT},http://[::1]:{PORT}"
 _cors_raw = (os.getenv("CORS_ORIGINS") or "").strip() or _DEFAULT_CORS_ORIGINS
-_allowed_cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()]
+_allowed_cors_origins = [o.strip().rstrip("/") for o in _cors_raw.split(",") if o.strip()]
 _allowed_cors_origins_lower = {o.lower() for o in _allowed_cors_origins}
+
+
+def _is_origin_allowed(origin: str, host_header: str, scheme: str) -> bool:
+    """Allow explicitly configured CORS origins or exact same-origin requests matching Host."""
+    norm_origin = origin.strip().rstrip("/").lower()
+    if not norm_origin:
+        return True
+    if "*" in _allowed_cors_origins_lower or norm_origin in _allowed_cors_origins_lower:
+        return True
+    norm_host = (host_header or "").strip().lower()
+    if norm_host:
+        http_scheme = "https" if scheme in ("https", "wss") else "http"
+        if norm_origin == f"{http_scheme}://{norm_host}":
+            return True
+    return False
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_cors_origins,
@@ -586,17 +713,26 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Admin-Key"],
 )
 
-_APP_CSP = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
-    "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
-    "img-src 'self' data: blob:; "
-    "connect-src 'self' ws: wss:; "
-    "object-src 'none'; "
-    "base-uri 'self'; "
-    "frame-ancestors 'none'"
-)
+def _build_app_csp(request: Request) -> str:
+    """Build per-request CSP narrowing connect-src to same-origin (no wildcard ws:/wss:)."""
+    host = (request.headers.get("host") or "").strip()
+    ws_scheme = "wss" if request.url.scheme == "https" else "ws"
+    # Validate host contains only safe RFC 3986 host[:port] characters before interpolating into header
+    if host and re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host):
+        connect_src = f"'self' {ws_scheme}://{host}"
+    else:
+        connect_src = "'self'"
+    return (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
+        "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
+        "img-src 'self' data: blob:; "
+        f"connect-src {connect_src}; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    )
 
 
 def _apply_security_headers(request: Request, response) -> None:
@@ -607,8 +743,14 @@ def _apply_security_headers(request: Request, response) -> None:
 
     if request.url.path.startswith("/uploads"):
         response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-    elif not request.url.path.startswith("/api/export/"):
-        response.headers.setdefault("Content-Security-Policy", _APP_CSP)
+        response.headers["Cache-Control"] = "private, no-store"
+    elif request.url.path.startswith("/api/export/"):
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        )
+    else:
+        response.headers.setdefault("Content-Security-Policy", _build_app_csp(request))
 
     if request.url.scheme == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -627,27 +769,49 @@ async def add_security_and_cache_headers(request: Request, call_next):
     # CSRF guard on state-changing browser requests (blocks cross-site form/fetch POSTs to localhost)
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and path != "/healthz":
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        origin = (request.headers.get("origin") or "").strip().lower()
+        origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+        host_header = request.headers.get("host") or ""
         if sec_fetch_site == "cross-site":
-            resp = JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
-            _apply_security_headers(request, resp)
-            return resp
-        if origin and "*" not in _allowed_cors_origins_lower and origin not in _allowed_cors_origins_lower:
+            # Permit cross-site fetch ONLY when Origin is explicitly allowlisted in CORS_ORIGINS
+            if not origin or (
+                "*" not in _allowed_cors_origins_lower
+                and origin not in _allowed_cors_origins_lower
+            ):
+                resp = JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
+                _apply_security_headers(request, resp)
+                return resp
+        if origin and not _is_origin_allowed(origin, host_header, request.url.scheme):
             resp = JSONResponse(status_code=403, content={"detail": "Disallowed request origin."})
             _apply_security_headers(request, resp)
             return resp
 
     expected_api_key = _get_fnds_api_key()
-    if (
-        expected_api_key
-        and (path.startswith("/api/") or path.startswith("/uploads/"))
-        and request.method != "OPTIONS"
-    ):
+    is_protected_path = (
+        path.startswith("/api/")
+        or path.startswith("/uploads/")
+        or path in ("/docs", "/redoc", "/openapi.json")
+    )
+    if expected_api_key and is_protected_path and request.method != "OPTIONS":
         provided_key = _extract_bearer_or_header(request.headers, "x-api-key")
         if not provided_key or not hmac.compare_digest(provided_key, expected_api_key):
             resp = JSONResponse(status_code=401, content={"detail": "Valid API key required."})
             _apply_security_headers(request, resp)
             return resp
+
+    # Fast-reject oversized upload requests before Starlette multipart parsing spools to /tmp
+    if path == "/api/upload-image" and request.method == "POST":
+        raw_cl = (request.headers.get("content-length") or "").strip()
+        if raw_cl:
+            try:
+                if int(raw_cl) > MAX_UPLOAD_REQUEST_BYTES:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"detail": "Upload payload too large. Max 10MB image file allowed."},
+                    )
+                    _apply_security_headers(request, resp)
+                    return resp
+            except ValueError:
+                pass
 
     response = await call_next(request)
     _apply_security_headers(request, response)
@@ -787,8 +951,13 @@ async def list_sessions():
 
 
 @app.get("/api/sessions/search")
-async def search_sessions(q: str = Query(..., min_length=1, max_length=200, description="Search query")):
+async def search_sessions(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=200, description="Search query"),
+):
     """Search sessions by title substring (case-insensitive)."""
+    if not check_ip_rate_limit(_get_client_ip(request), "search", REST_READ_RPM):
+        raise HTTPException(status_code=429, detail="Too many search requests. Please slow down.")
     sessions = await asyncio.to_thread(database.search_sessions, q)
     for s in sessions:
         s["is_active"] = _state.is_active(s["id"])
@@ -813,9 +982,9 @@ async def delete_session(session_id: str):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    # Delete DB row first so any cancelling pipeline sees the session as gone and won't write FK rows
-    await asyncio.to_thread(database.delete_session, session_id)
+    # Signal cancellation before unlinking uploaded images so active vision tasks stop cleanly
     _state.cancel_session_pipeline(session_id)
+    await asyncio.to_thread(database.delete_session, session_id)
     open_sockets = _state.cleanup_session(session_id)
     for sock in open_sockets:
         try:
@@ -836,7 +1005,8 @@ async def get_messages(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found")
 
     messages = await asyncio.to_thread(database.get_session_messages, session_id)
-    # Parse JSON fields for the response
+    feedback_map = await asyncio.to_thread(database.get_session_feedback_map, session_id)
+    # Parse JSON fields for the response and attach persisted user feedback state
     for msg in messages:
         for field in ("claims_json", "sources_json", "highlights_json", "forensic_json"):
             if msg.get(field):
@@ -846,7 +1016,9 @@ async def get_messages(session_id: str):
                     pass
         if msg.get("forensic_json") and not msg.get("forensic_analysis"):
             msg["forensic_analysis"] = msg["forensic_json"]
-    return {"messages": messages}
+        if msg.get("id") in feedback_map:
+            msg["user_feedback"] = feedback_map[msg["id"]]
+    return {"messages": messages, "is_active": is_pipeline_active(session_id)}
 
 
 # ── Image Upload ──────────────────────────────────────────────────────────────
@@ -925,7 +1097,8 @@ def _validate_and_reencode_image(raw_bytes: bytes, content_type: str) -> bytes:
             elif save_fmt == "PNG":
                 img.save(out, format="PNG")
             elif save_fmt == "GIF":
-                img.save(out, format="GIF")
+                img.info.pop("comment", None)
+                img.save(out, format="GIF", comment=b"")
             else:
                 img.save(out, format="WEBP", quality=90)
             return out.getvalue()
@@ -980,7 +1153,8 @@ async def upload_image(request: Request, file: UploadFile = File(...)):
         )
 
     try:
-        clean_bytes = await asyncio.to_thread(_validate_and_reencode_image, contents, file.content_type)
+        async with _PILLOW_SEMAPHORE:
+            clean_bytes = await asyncio.to_thread(_validate_and_reencode_image, contents, file.content_type)
     except ValueError as img_err:
         raise HTTPException(status_code=400, detail=str(img_err))
 
@@ -1095,6 +1269,27 @@ async def submit_feedback(
     if message.get("role") != "assistant" or message.get("cancelled"):
         raise HTTPException(status_code=400, detail="Feedback can only be submitted on completed assistant verdicts")
 
+    orig_verdict_upper = str(message.get("verdict") or "").strip().upper()
+    if (
+        feedback_type == "positive"
+        and corrected_verdict
+        and orig_verdict_upper in ("REAL", "FAKE")
+        and corrected_verdict != orig_verdict_upper
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Positive feedback cannot specify a corrected_verdict that conflicts with the original verdict",
+        )
+    if (
+        feedback_type == "negative"
+        and orig_verdict_upper in ("REAL", "FAKE")
+        and corrected_verdict == orig_verdict_upper
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Negative feedback corrected_verdict must differ from the original verdict",
+        )
+
     if await asyncio.to_thread(database.has_feedback_for_message, session_id, message_id):
         raise HTTPException(status_code=409, detail="Feedback already submitted for this message")
 
@@ -1138,9 +1333,7 @@ async def submit_feedback(
     if is_url_or_image_msg and extracted_claims_text:
         retrain_text = extracted_claims_text
     else:
-        retrain_text = raw_content_text or extracted_claims_text
-    if not retrain_text:
-        retrain_text = (message.get("conclusion") or "").strip() or None
+        retrain_text = raw_content_text or extracted_claims_text or None
 
     # Store feedback (catch IntegrityError for concurrent duplicate submission TOCTOU)
     try:
@@ -1184,12 +1377,14 @@ async def submit_feedback(
 # ── Export Endpoint ───────────────────────────────────────────────────────────
 
 @app.post("/api/export/{message_id}")
-async def export_result(message_id: int):
+async def export_result(request: Request, message_id: int):
     """
     Generate a self-contained HTML file with the fact-check result.
     Includes verdict banner, per-claim table, conclusion, and clickable source links.
     All CSS embedded inline — no external dependencies.
     """
+    if not check_ip_rate_limit(_get_client_ip(request), "export", REST_EXPORT_RPM):
+        raise HTTPException(status_code=429, detail="Too many export requests. Please slow down.")
     message = await asyncio.to_thread(database.get_message, message_id)
     if not message:
         raise HTTPException(status_code=404, detail="Message not found")
@@ -1197,23 +1392,37 @@ async def export_result(message_id: int):
     if message["role"] != "assistant" or message.get("cancelled"):
         raise HTTPException(status_code=400, detail="Can only export assistant verdict messages")
 
-    # Parse JSON fields
+    # Parse JSON fields defensively (guard against malformed non-list/non-dict payloads)
     claims = []
     sources = []
     highlights = []
+    forensic_data = None
     if message.get("claims_json"):
         try:
-            claims = json.loads(message["claims_json"]) if isinstance(message["claims_json"], str) else message["claims_json"]
+            parsed_claims = json.loads(message["claims_json"]) if isinstance(message["claims_json"], str) else message["claims_json"]
+            if isinstance(parsed_claims, list):
+                claims = parsed_claims
         except (json.JSONDecodeError, TypeError):
             pass
     if message.get("sources_json"):
         try:
-            sources = json.loads(message["sources_json"]) if isinstance(message["sources_json"], str) else message["sources_json"]
+            parsed_sources = json.loads(message["sources_json"]) if isinstance(message["sources_json"], str) else message["sources_json"]
+            if isinstance(parsed_sources, list):
+                sources = parsed_sources
         except (json.JSONDecodeError, TypeError):
             pass
     if message.get("highlights_json"):
         try:
-            highlights = json.loads(message["highlights_json"]) if isinstance(message["highlights_json"], str) else message["highlights_json"]
+            parsed_hl = json.loads(message["highlights_json"]) if isinstance(message["highlights_json"], str) else message["highlights_json"]
+            if isinstance(parsed_hl, list):
+                highlights = parsed_hl
+        except (json.JSONDecodeError, TypeError):
+            pass
+    if message.get("forensic_json"):
+        try:
+            parsed_fa = json.loads(message["forensic_json"]) if isinstance(message["forensic_json"], str) else message["forensic_json"]
+            if isinstance(parsed_fa, dict) and parsed_fa:
+                forensic_data = parsed_fa
         except (json.JSONDecodeError, TypeError):
             pass
 
@@ -1259,7 +1468,7 @@ async def export_result(message_id: int):
             c_fusion_case = _escape_html(f'Case {c.get("fusion_case")}') if c.get("fusion_case") else ""
 
             # Style badges
-            features = c.get("features") or {}
+            features = c.get("features") if isinstance(c.get("features"), dict) else {}
             style_badges = ""
             if features.get("caps_flag"):
                 style_badges += '<span style="background:#fef2f2;color:#dc2626;padding:2px 6px;border-radius:4px;font-size:0.75em;font-weight:600;margin-right:4px;">🔠 HIGH CAPS</span>'
@@ -1319,15 +1528,40 @@ async def export_result(message_id: int):
             title = _escape_html(str(s.get("title") or s.get("url") or "Source"))
             raw_url = str(s.get("url") or "").strip()
             parsed_u = urlparse(raw_url)
-            safe_href = raw_url if (parsed_u.scheme.lower() in ("http", "https") and bool(parsed_u.netloc)) else "#"
-            source_links += (
-                f'<li style="margin-bottom:6px;"><a href="{_escape_html(safe_href)}" '
-                f'target="_blank" rel="noopener noreferrer" '
-                f'style="color:#2563eb;text-decoration:underline;">{title}</a></li>'
-            )
-        sources_html = f"""
+            if parsed_u.scheme.lower() in ("http", "https") and bool(parsed_u.netloc):
+                source_links += (
+                    f'<li style="margin-bottom:6px;"><a href="{_escape_html(raw_url)}" '
+                    f'target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#2563eb;text-decoration:underline;">{title}</a></li>'
+                )
+            else:
+                source_links += f'<li style="margin-bottom:6px;color:#374151;">{title}</li>'
+        if source_links:
+            sources_html = f"""
         <h3 style="margin-top:24px;color:#374151;">Sources</h3>
         <ul style="padding-left:20px;">{source_links}</ul>"""
+
+    # Build Visual Forensics HTML when available
+    forensic_html = ""
+    if forensic_data:
+        f_verdict = _escape_html(str(forensic_data.get("verdict") or "UNVERIFIABLE").upper())
+        try:
+            f_conf_val = float(forensic_data.get("confidence"))
+            f_conf_str = f"{f_conf_val * 100:.0f}%" if math.isfinite(f_conf_val) else "—"
+        except (TypeError, ValueError):
+            f_conf_str = "—"
+        f_summary = _escape_html(str(forensic_data.get("summary") or ""))
+        f_flags = forensic_data.get("red_flags") if isinstance(forensic_data.get("red_flags"), list) else []
+        f_flags_html = ""
+        if f_flags:
+            flag_items = "".join(f"<li>{_escape_html(str(flg))}</li>" for flg in f_flags if flg)
+            if flag_items:
+                f_flags_html = f'<ul style="padding-left:20px;margin-top:6px;color:#b91c1c;">{flag_items}</ul>'
+        forensic_html = f"""
+        <h3 style="margin-top:24px;color:#374151;">Visual Forensic Investigation</h3>
+        <p style="margin-top:6px;"><strong>Verdict:</strong> {f_verdict} ({f_conf_str})</p>
+        {f'<p style="margin-top:4px;color:#4b5563;">{f_summary}</p>' if f_summary else ''}
+        {f_flags_html}"""
 
     # Build highlights HTML
     highlights_html = ""
@@ -1344,8 +1578,8 @@ async def export_result(message_id: int):
     formatted_conclusion = formatted_conclusion.replace("\n", "<br>")
 
     evidence_card_html = (
-        f'<div class="card">{sources_html}{highlights_html}</div>'
-        if (sources_html or highlights_html)
+        f'<div class="card">{forensic_html}{sources_html}{highlights_html}</div>'
+        if (forensic_html or sources_html or highlights_html)
         else ""
     )
 
@@ -1423,15 +1657,22 @@ def _escape_html(text: str) -> str:
 # ── Model Status Endpoint ────────────────────────────────────────────────────
 
 @app.get("/api/model-status")
-async def model_status():
+async def model_status(request: Request):
     """
     Check the status of the ML model and feedback/retrain system.
     Returns: model loaded?, feedback count, retrain available?, retrain in progress?
     """
+    if not check_ip_rate_limit(_get_client_ip(request), "model_status", REST_READ_RPM):
+        raise HTTPException(status_code=429, detail="Too many status requests. Please slow down.")
     unused_count = await asyncio.to_thread(database.get_qualifying_unused_feedback_count, RETRAIN_MIN_GENUINENESS)
 
-    # Check if RoBERTa model is loaded via ml_engine
+    # Offload get_model_info() off the asyncio event loop so model reload locks never freeze /healthz or WS
     model_loaded = ml_engine.is_model_loaded()
+    ensemble_info = (
+        await asyncio.to_thread(ml_engine.get_model_info)
+        if hasattr(ml_engine, "get_model_info")
+        else None
+    )
 
     return {
         "model_loaded": model_loaded,
@@ -1439,7 +1680,7 @@ async def model_status():
         "retrain_threshold": RETRAIN_THRESHOLD,
         "retrain_available": unused_count >= RETRAIN_THRESHOLD,
         "retrain_in_progress": retrain_in_progress,
-        "ensemble_info": ml_engine.get_model_info() if hasattr(ml_engine, "get_model_info") else None,
+        "ensemble_info": ensemble_info,
     }
 
 
@@ -1567,6 +1808,17 @@ async def heartbeat_watchdog(session_id: str):
                 break
 
 
+def _extract_embedded_url(text: str) -> str | None:
+    """Extract first http(s) URL from prose while preserving balanced parentheses (e.g. Wikipedia links)."""
+    m = re.search(r"https?://[^\s<>\"']+", text or "")
+    if not m:
+        return None
+    candidate = m.group(0).rstrip(".,;!?")
+    while candidate.endswith(")") and candidate.count(")") > candidate.count("("):
+        candidate = candidate[:-1].rstrip(".,;!?")
+    return candidate or None
+
+
 async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, *, preclaimed: bool = False):
     """
     Execute the full analysis pipeline with real-time progress updates.
@@ -1610,6 +1862,11 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
         return run_cancel_event.is_set()
 
     try:
+        # Early cancel guard: closes the first-tick window between task claim and registration
+        if _is_cancelled():
+            cancel_handled = True
+            await _handle_cancel(session_id, websocket)
+            return
         raw_text = input_data.get("text")
         raw_image_path = input_data.get("image_path")
         raw_url = input_data.get("url")
@@ -1660,9 +1917,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
         elif url:
             target_url = sanitizer.normalize_http_url(url)
         elif text:
-            embedded_match = re.search(r"https?://[^\s<>\"']+", text)
-            if embedded_match:
-                target_url = embedded_match.group(0).rstrip(".,);")
+            target_url = _extract_embedded_url(text)
 
         if target_url:
             try:
@@ -1700,7 +1955,6 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             "message": "📝 Extracting claims...",
         }, fallback_ws=websocket)
 
-        active_browser = await _get_browser()
         if target_url and not image_path:
             await _broadcast_session(session_id, {
                 "type": "progress",
@@ -1709,6 +1963,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 "step_title": "Fetching Article Content",
                 "message": "🌐 Fetching URL content...",
             }, fallback_ws=websocket)
+            active_browser = await _get_browser()
             scraped_text = await retriever.extract_article_text(target_url, active_browser)
             if scraped_text:
                 combined_source = (
@@ -1718,22 +1973,29 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 )
                 extraction = await extractor.extract_claims_from_url_content(target_url, combined_source)
             else:
-                logger.warning(f"URL scraping failed for {target_url[:60]}, falling back to raw extraction")
+                logger.warning(f"URL scraping failed for {sanitizer.redact_secrets(target_url[:60])}, falling back to raw extraction")
                 extraction = await extractor.extract_claims(text=text or target_url, image_path=image_path)
         else:
             cached_result = None
-            if text and not image_path:
+            if text and not image_path and not target_url:
                 cached_result = await asyncio.to_thread(cache.get_cached, text)
 
             if cached_result:
                 extraction = cached_result
                 logger.info(f"📦 Cache hit for input in session {session_id[:8]}...")
             else:
+                # Preserve target_url context even when text + url + image are all submitted together
+                effective_text = text
+                if target_url:
+                    if effective_text and target_url not in effective_text:
+                        effective_text = f"{effective_text}\nReference URL: {target_url}"
+                    elif not effective_text:
+                        effective_text = target_url
                 extraction = await extractor.extract_claims(
-                    text=text or target_url,
+                    text=effective_text,
                     image_path=image_path,
                 )
-                if text and not image_path and extraction.get("claims") and not extraction.get("is_fallback"):
+                if text and not image_path and not target_url and extraction.get("claims") and not extraction.get("is_fallback"):
                     await asyncio.to_thread(cache.set_cached, text, extraction)
 
         if extraction.get("title"):
@@ -1794,7 +2056,25 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 }, fallback_ws=websocket)
                 return res
 
-        search_results = list(await asyncio.gather(*(_verify_one(c) for c in claims)))
+        raw_search_results = await asyncio.gather(*(_verify_one(c) for c in claims), return_exceptions=True)
+        search_results = []
+        for c_obj, s_res in zip(claims, raw_search_results):
+            if isinstance(s_res, BaseException):
+                if isinstance(s_res, asyncio.CancelledError):
+                    raise s_res
+                logger.warning(f"⚠️ Single-claim retrieval failed gracefully: {sanitizer.redact_secrets(str(s_res))}")
+                search_results.append({
+                    "claim": c_obj["claim"],
+                    "stance": "INCONCLUSIVE",
+                    "evidence_level": "NONE",
+                    "sources": [],
+                    "source_count": 0,
+                    "supports_count": 0,
+                    "contradicts_count": 0,
+                    "conclusion": "Web retrieval failed for this claim.",
+                })
+            else:
+                search_results.append(s_res)
 
         if _is_cancelled():
             ml_task.cancel()
@@ -1883,9 +2163,10 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             return
 
         first_cv = claim_verdicts[0] if claim_verdicts else {}
+        stored_confidence = round(float(final_confidence), 4)
         result_data = {
             "verdict": final_verdict,
-            "confidence": round(final_confidence, 2),
+            "confidence": stored_confidence,
             "conclusion": overall_conclusion,
             "claims": claim_verdicts,
             "sources": all_sources,
@@ -1912,7 +2193,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 url=target_url if (url or input_type == "url") else None,
                 claims_json=json.dumps(claim_verdicts),
                 verdict=final_verdict,
-                confidence=final_confidence,
+                confidence=stored_confidence,
                 conclusion=overall_conclusion,
                 sources_json=json.dumps(all_sources),
                 highlights_json=json.dumps(list(set(all_highlights))),
@@ -1957,24 +2238,20 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
         }, fallback_ws=websocket)
     finally:
         run_cancel_event.set()
-        _state.unregister_pipeline_task(session_id, current_task)
         if ml_task is not None:
             if not ml_task.done():
                 ml_task.cancel()
             elif not ml_task.cancelled():
                 _ = ml_task.exception()
         watchdog_task.cancel()
-        _state.pop_active(session_id)
-        _state.pop_cancel(session_id)
-        _state.pop_progress(session_id)
+        # Only release session pipeline state if THIS task still owns the session (never clobber a newer run)
+        _state.release_pipeline_if_owner(session_id, current_task)
         if not await asyncio.to_thread(database.get_session, session_id):
             _state.cleanup_session(session_id)
 
 
 async def _handle_cancel(session_id: str, websocket: WebSocket):
-    """Handle pipeline cancellation — clean stop with no partial results."""
-    await _broadcast_session(session_id, {"type": "cancelled"}, fallback_ws=websocket)
-
+    """Handle pipeline cancellation — persist DB row BEFORE releasing active slot & broadcasting cancelled."""
     if await asyncio.to_thread(database.get_session, session_id):
         try:
             await asyncio.to_thread(
@@ -1986,6 +2263,7 @@ async def _handle_cancel(session_id: str, websocket: WebSocket):
             )
         except sqlite3.IntegrityError:
             pass
+    await _broadcast_session(session_id, {"type": "cancelled"}, fallback_ws=websocket)
     logger.info(f"⏹️ Pipeline cancelled for session {session_id[:8]}...")
 
 
@@ -1996,8 +2274,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
     Enforces Origin allowlist (CSWSH), optional API key auth, connection caps,
     payload size cap, and per-IP rate limiting.
     """
-    origin = (websocket.headers.get("origin") or "").strip().lower()
-    if origin and _allowed_cors_origins_lower and "*" not in _allowed_cors_origins_lower and origin not in _allowed_cors_origins_lower:
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/").lower()
+    host_header = websocket.headers.get("host") or ""
+    if origin and not _is_origin_allowed(origin, host_header, websocket.url.scheme):
         logger.warning(f"🚫 Rejected WebSocket from disallowed Origin: {origin!r}")
         await websocket.close(code=1008)
         return
@@ -2010,13 +2289,20 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
             return
 
     conn_id = uuid.uuid4().hex
-    if not _state.try_add_connection(session_id, conn_id, MAX_WS_TOTAL_CONNECTIONS, MAX_WS_CONNECTIONS_PER_SESSION):
+    client_ip = _get_client_ip(websocket)
+    if not _state.try_add_connection(
+        session_id,
+        conn_id,
+        MAX_WS_TOTAL_CONNECTIONS,
+        MAX_WS_CONNECTIONS_PER_SESSION,
+        client_ip=client_ip,
+        max_per_ip=MAX_WS_CONNECTIONS_PER_IP,
+    ):
         await websocket.close(code=1013)
         return
 
     try:
         await websocket.accept()
-        client_ip = _get_client_ip(websocket)
         logger.info(f"🔗 WebSocket connected: session {session_id[:8]}...")
 
         # Verify session exists BEFORE binding socket (prevents post-terminal reconnect race)
@@ -2048,7 +2334,14 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
 
     try:
         while True:
-            raw = await websocket.receive_text()
+            try:
+                raw = await websocket.receive_text()
+            except KeyError:
+                await _safe_ws_send(websocket, {
+                    "type": "error",
+                    "message": "Binary WebSocket frames are not supported; send JSON text.",
+                })
+                continue
             if len(raw.encode("utf-8")) > MAX_WS_PAYLOAD_BYTES:
                 await _safe_ws_send(websocket, {
                     "type": "error",
@@ -2084,16 +2377,16 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                     await _safe_ws_send(websocket, {"type": "cancelled"})
                 continue
 
-            if msg_type == "ping":
-                _state.set_ping(session_id, time.time())
-                await _safe_ws_send(websocket, {"type": "pong"})
-                continue
-
             if not check_ip_rate_limit(client_ip, "ws_frames", WS_FRAMES_RPM):
                 await _safe_ws_send(websocket, {
                     "type": "rate_limited",
                     "message": "Rate limit exceeded. Please slow down.",
                 })
+                continue
+
+            if msg_type == "ping":
+                _state.set_ping(session_id, time.time())
+                await _safe_ws_send(websocket, {"type": "pong"})
                 continue
 
             if msg_type == "analyze":

@@ -58,6 +58,17 @@ STYLE_SHORTCUT_CONF_CAP = 0.75
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _safe_nonneg_int(val) -> int:
+    """Safely parse a non-negative integer count without crashing on malformed inputs."""
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        parsed = int(float(val))
+        return max(0, parsed)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _search_to_label(stance: str) -> str | None:
     """
     Convert search stance to a Real/Fake label for comparison with ML.
@@ -111,8 +122,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
     evidence_level = search_result.get("evidence_level", "NONE")
     search_conclusion = search_result.get("conclusion", "")
     sources = search_result.get("sources", [])
-    supports_count = int(search_result.get("supports_count") or 0)
-    contradicts_count = int(search_result.get("contradicts_count") or 0)
+    supports_count = _safe_nonneg_int(search_result.get("supports_count"))
+    contradicts_count = _safe_nonneg_int(search_result.get("contradicts_count"))
     provided_credibility = search_result.get("source_credibility")
     cred_summary = (
         provided_credibility
@@ -121,13 +132,27 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
     )
 
     output_credibility = cred_summary if provided_credibility is not None else None
+    evidence_origin = search_result.get("evidence_origin")
+    if not isinstance(evidence_origin, str) or not evidence_origin.strip():
+        evidence_origin = None
+    is_low_cred_search = bool(
+        cred_summary and (
+            cred_summary.get("tier_summary") == "low_credibility"
+            or (
+                cred_summary.get("tier_summary") == "mixed"
+                and _safe_nonneg_int(cred_summary.get("authoritative_count")) == 0
+                and _safe_nonneg_int(cred_summary.get("mainstream_count")) == 0
+                and _safe_nonneg_int(cred_summary.get("low_credibility_count")) > 0
+            )
+        )
+    )
     if (
         stance in ("SUPPORTS", "CONTRADICTS")
         and evidence_level in STRONG_EVIDENCE_LEVELS
-        and cred_summary
-        and cred_summary.get("tier_summary") == "low_credibility"
+        and (is_low_cred_search or not sources)
     ):
-        logger.info("  ⚠️ Credibility guardrail: downgrading low-credibility %s %s to WEAK", evidence_level, stance)
+        reason = "low-credibility" if is_low_cred_search else "zero-source"
+        logger.info("  ⚠️ Credibility guardrail: downgrading %s %s %s to WEAK", reason, evidence_level, stance)
         evidence_level = "WEAK"
 
     ml_label = ml_result.get("ml_label")  # "Real", "Fake", or None
@@ -160,11 +185,11 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             if isinstance(forensic_analysis, dict)
             else "UNVERIFIABLE"
         )
-        if search_label and evidence_level in STRONG_EVIDENCE_LEVELS:
+        if search_label and evidence_level in STRONG_EVIDENCE_LEVELS and bool(sources):
             verdict = search_label.upper()
             confidence = search_confidence * SEARCH_ONLY_PENALTY
             flag = "🔍 Search-only mode (ML model unavailable)"
-        elif evidence_level == "CONFLICTING":
+        elif evidence_level == "CONFLICTING" or (stance == "MIXED" and bool(sources) and evidence_level != "NONE"):
             verdict = "MIXED"
             confidence = search_confidence * SEARCH_ONLY_PENALTY
             flag = "⚖️ Conflicting evidence, ML unavailable"
@@ -199,10 +224,12 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             search_conclusion, sources, highlights, features,
             forensic_analysis=forensic_analysis,
             source_credibility=output_credibility,
+            style_discounted=style_discounted,
+            evidence_origin=evidence_origin,
         )
 
-    # ── Case 5: Search evidence CONFLICTING ──
-    if evidence_level == "CONFLICTING":
+    # ── Case 5: Search evidence CONFLICTING (or non-directional MIXED with sources) ──
+    if evidence_level == "CONFLICTING" or (stance == "MIXED" and bool(sources) and evidence_level != "NONE"):
         verdict = "MIXED"
         confidence = (search_confidence + ml_confidence) / 2
         flag = "⚖️ Conflicting evidence from sources"
@@ -217,6 +244,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             search_conclusion, sources, highlights, features,
             forensic_analysis=forensic_analysis,
             source_credibility=output_credibility,
+            style_discounted=style_discounted,
+            evidence_origin=evidence_origin,
         )
 
     # ── Case 1: Search & ML agree ──
@@ -227,7 +256,7 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
         if evidence_level in STRONG_EVIDENCE_LEVELS
         else uncorroborated_ml_conf
     )
-    if _do_they_agree(stance, ml_label) and (
+    if _do_they_agree(stance, ml_label) and not is_low_cred_search and (
         evidence_level in STRONG_EVIDENCE_LEVELS
         or (effective_c1_ml_conf is not None and effective_c1_ml_conf >= ML_CONFIDENCE_THRESHOLD)
     ):
@@ -252,10 +281,12 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             search_conclusion, sources, highlights, features,
             forensic_analysis=forensic_analysis,
             source_credibility=output_credibility,
+            style_discounted=style_discounted,
+            evidence_origin=evidence_origin,
         )
 
-    # ── Case 2: Search STRONG/MODERATE + ML disagrees ──
-    if evidence_level in STRONG_EVIDENCE_LEVELS:
+    # ── Case 2: Search STRONG/MODERATE (with real web sources) + ML disagrees ──
+    if evidence_level in STRONG_EVIDENCE_LEVELS and bool(sources):
         search_label = _search_to_label(stance)
         if search_label:
             verdict = search_label.upper()
@@ -272,6 +303,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
                 search_conclusion, sources, highlights, features,
                 forensic_analysis=forensic_analysis,
                 source_credibility=output_credibility,
+                style_discounted=style_discounted,
+                evidence_origin=evidence_origin,
             )
 
     # ── Case 3: Search WEAK/NONE or non-directional (INCONCLUSIVE/MIXED) + ML confident ──
@@ -280,6 +313,34 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
         and uncorroborated_ml_conf is not None
         and uncorroborated_ml_conf >= ML_CONFIDENCE_THRESHOLD
     ):
+        # Guard against uncorroborated text-only ML Real silently discarding high-confidence visual manipulation
+        if ml_label == "Real" and isinstance(forensic_analysis, dict):
+            f_verdict_c3 = str(forensic_analysis.get("verdict") or "UNVERIFIABLE").upper()
+            f_conf_c3 = _safe_prob(forensic_analysis.get("confidence"), 0.0)
+            if f_verdict_c3 == "LIKELY_FAKE" and f_conf_c3 >= FORENSIC_CONFIDENCE_THRESHOLD:
+                if f_conf_c3 > uncorroborated_ml_conf:
+                    verdict = "FAKE"
+                    confidence = _combine_bayesian_confidence(f_conf_c3, 1.0 - uncorroborated_ml_conf)
+                    flag = "🔬 Visual forensics (LIKELY_FAKE) overrides uncorroborated text-only ML Real"
+                else:
+                    verdict = "MIXED"
+                    confidence = round((f_conf_c3 + uncorroborated_ml_conf) / 2.0, 4)
+                    flag = "⚖️ Visual forensics (LIKELY_FAKE) conflicts with text-only ML Real"
+                case = 3
+                logger.info(
+                    f"  ⚖️ Case 3 (forensic vs ML Real): {claim[:50]}... → {verdict} ({confidence:.0%})"
+                )
+                return _build_verdict(
+                    claim, verdict, confidence, flag, case,
+                    stance, evidence_level, search_confidence,
+                    ml_label, ml_confidence,
+                    search_conclusion, sources, highlights, features,
+                    forensic_analysis=forensic_analysis,
+                    source_credibility=output_credibility,
+                    style_discounted=style_discounted,
+                    evidence_origin=evidence_origin,
+                )
+
         verdict = ml_label.upper()
         confidence = round(uncorroborated_ml_conf, 4)
         flag = (
@@ -298,6 +359,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
             search_conclusion, sources, highlights, features,
             forensic_analysis=forensic_analysis,
             source_credibility=output_credibility,
+            style_discounted=style_discounted,
+            evidence_origin=evidence_origin,
         )
 
     # ── Case 4: Search WEAK/NONE + ML uncertain ──
@@ -327,6 +390,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
                     search_conclusion, sources, highlights, features,
                     forensic_analysis=forensic_analysis,
                     source_credibility=output_credibility,
+                    style_discounted=style_discounted,
+                    evidence_origin=evidence_origin,
                 )
             elif forensic_verdict == "LIKELY_REAL":
                 # Anti-whitewashing guard: only emit REAL when ML also leans Real (capped <= 0.75)
@@ -345,6 +410,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
                         search_conclusion, sources, highlights, features,
                         forensic_analysis=forensic_analysis,
                         source_credibility=output_credibility,
+                        style_discounted=style_discounted,
+                        evidence_origin=evidence_origin,
                     )
             elif forensic_verdict == "SUSPICIOUS":
                 # SUSPICIOUS + ML fake → push toward FAKE
@@ -363,6 +430,8 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
                         search_conclusion, sources, highlights, features,
                         forensic_analysis=forensic_analysis,
                         source_credibility=output_credibility,
+                        style_discounted=style_discounted,
+                        evidence_origin=evidence_origin,
                     )
 
     verdict = "UNVERIFIED"
@@ -383,7 +452,9 @@ def fuse_claim(search_result: dict, ml_result: dict, forensic_analysis: dict | N
         ml_label, ml_confidence,
         search_conclusion, sources, highlights, features,
         forensic_analysis=forensic_analysis,
-        source_credibility=provided_credibility,
+        source_credibility=output_credibility,
+        style_discounted=style_discounted,
+        evidence_origin=evidence_origin,
     )
 
 
@@ -424,9 +495,19 @@ def aggregate_claims(claim_verdicts: list[dict]) -> tuple[str, float]:
     if len(verdict_set) == 1:
         return verdicts[0], avg_confidence
 
-    # Mix of REAL + FAKE (with or without others)
+    # Mix of REAL + FAKE (with or without others) — average consistently across substantive claims
     if "REAL" in verdict_set and "FAKE" in verdict_set:
-        return "MIXED", avg_confidence
+        substantive_confs = [
+            _safe_prob(cv.get("confidence"), 0.0)
+            for cv in claim_verdicts
+            if cv.get("verdict") in ("REAL", "FAKE")
+        ]
+        mixed_conf = (
+            round(sum(substantive_confs) / len(substantive_confs), 4)
+            if substantive_confs
+            else avg_confidence
+        )
+        return "MIXED", mixed_conf
 
     # Count occurrences for majority vote
     counts = Counter(verdicts)
@@ -435,7 +516,12 @@ def aggregate_claims(claim_verdicts: list[dict]) -> tuple[str, float]:
 
     # Do not let a minority substantive claim erase equal/majority MIXED claims
     if "MIXED" in counts and (not substantive or counts["MIXED"] >= max(substantive.values())):
-        return "MIXED", avg_confidence
+        mixed_confs = [
+            _safe_prob(cv.get("confidence"), 0.0)
+            for cv in claim_verdicts
+            if cv.get("verdict") in ("MIXED", "REAL", "FAKE")
+        ]
+        return "MIXED", (round(sum(mixed_confs) / len(mixed_confs), 4) if mixed_confs else avg_confidence)
 
     if substantive:
         winner = max(substantive, key=lambda k: substantive[k])
@@ -445,6 +531,11 @@ def aggregate_claims(claim_verdicts: list[dict]) -> tuple[str, float]:
             if cv.get("verdict") == winner
         ]
         substantive_conf = sum(winner_confs) / len(winner_confs) if winner_confs else avg_confidence
+        # Mild coverage factor when majority of claims remain UNVERIFIED (prevents 1 REAL + 5 UNVERIFIED showing 95%)
+        unverified_count = counts.get("UNVERIFIED", 0)
+        if unverified_count > len(winner_confs):
+            coverage = len(winner_confs) / len(claim_verdicts)
+            substantive_conf *= (0.70 + 0.30 * coverage)
         return winner, round(substantive_conf, 4)
 
     return "UNVERIFIED", avg_confidence
@@ -543,10 +634,10 @@ def _compute_search_confidence(
     if stance == "INCONCLUSIVE" and supports_count == 0 and contradicts_count == 0:
         base = min(base, 0.45)
 
-    # Boost for clear stance aligned with matching source count
+    # Boost for clear stance aligned with >= 2 agreeing sources (avoid single-source max bonus)
     if stance in ("SUPPORTS", "CONTRADICTS"):
         total = supports_count + contradicts_count
-        if total > 0:
+        if total >= 2:
             dominant = supports_count if stance == "SUPPORTS" else contradicts_count
             agreement_ratio = dominant / total
             # Scale: 0.6 agreement = no boost, 1.0 = full boost
@@ -581,6 +672,8 @@ def _build_verdict(
     features: dict,
     forensic_analysis: dict | None = None,
     source_credibility: dict | None = None,
+    style_discounted: bool = False,
+    evidence_origin: str | None = None,
 ) -> dict:
     """Build the standardized verdict dict for the pipeline."""
     result = {
@@ -603,4 +696,8 @@ def _build_verdict(
         result["forensic_analysis"] = forensic_analysis
     if source_credibility is not None:
         result["source_credibility"] = source_credibility
+    if style_discounted:
+        result["style_discounted"] = True
+    if evidence_origin:
+        result["evidence_origin"] = evidence_origin
     return result

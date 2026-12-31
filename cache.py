@@ -17,9 +17,9 @@ import time
 
 from dotenv import load_dotenv
 
-import database
-
 load_dotenv()
+
+import database
 
 
 def _parse_ttl_hours() -> float:
@@ -31,19 +31,24 @@ def _parse_ttl_hours() -> float:
         return 24.0
 
 
+def _env_or(name: str, default: str) -> str:
+    val = (os.getenv(name) or "").strip()
+    return val if val else default
+
+
 CACHE_TTL_HOURS = _parse_ttl_hours()
 MAX_CACHE_ENTRIES = 10_000
 
 # Dynamically tracks all active extraction LLM settings so changing any provider/model
 # in .env automatically invalidates stale claim extraction cache entries.
 EXTRACTION_MODEL_VERSION = (os.getenv("EXTRACTION_MODEL_VERSION") or "").strip() or (
-    f"v5:{os.getenv('LLM_PRIMARY_PROVIDER', 'groq').strip().lower()}:"
-    f"{os.getenv('GROQ_MODEL', 'qwen/qwen3.8-27b')}:"
-    f"{os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')}:"
-    f"{os.getenv('MUSE_MODEL', 'muse-ember-1.1-free')}:"
-    f"{os.getenv('DEEPSEEK_MODEL', 'deepseek-v4.1-flash-free')}:"
-    f"{os.getenv('NEMOTRON_MODEL', 'nemotron-3.5-lightning-free')}:"
-    f"{os.getenv('OLLAMA_MODEL', 'qwen2.5vl:7b')}"
+    f"v5:{_env_or('LLM_PRIMARY_PROVIDER', 'groq').lower()}:"
+    f"{_env_or('GROQ_MODEL', 'qwen/qwen3.8-27b')}:"
+    f"{_env_or('GEMINI_MODEL', 'gemini-3.5-flash-lite')}:"
+    f"{_env_or('MUSE_MODEL', 'muse-ember-1.1-free')}:"
+    f"{_env_or('DEEPSEEK_MODEL', 'deepseek-v4.1-flash-free')}:"
+    f"{_env_or('NEMOTRON_MODEL', 'nemotron-3.5-lightning-free')}:"
+    f"{_env_or('OLLAMA_MODEL', 'qwen2.5vl:7b')}"
 )
 
 

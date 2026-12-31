@@ -21,6 +21,7 @@ import math
 import os
 import re
 import threading
+import unicodedata
 from typing import Optional
 
 try:
@@ -79,11 +80,12 @@ _HINGLISH_CUES_RE = re.compile(
     r"\b(?:hai|hain|nahi|nahin|kya|kyun|kyunki|kaise|kaisa|kaisi|aur|mein|"
     r"karne|karna|karta|karti|karte|kiya|karaya|karwaya|diya|liya|gaya|gayi|gaye|"
     r"sarkar|sarkari|bharat|desh|sach|jhoot|jhooth|jhoota|farzi|nakli|asli|afwah|"
-    r"khabar|viral\s+video|aaj|kal|liye|hoga|hogi|honge|hota|hoti|hote|"
+    r"khabar|aaj|kal|liye|hoga|hogi|honge|hota|hoti|hote|"
     r"raha|rahi|rahe|wala|wale|wali|bhi|tha|thi|sakta|sakti|sakte|chahiye|"
-    r"paas|saath|baad|pehle|abhi|phir|bahut|bhot|bohot|zyada|sirf|bilkul|"
+    r"saath|baad|pehle|abhi|phir|bahut|bhot|bohot|zyada|sirf|bilkul|"
     r"puri|poori|tarah|apna|apni|apne|unka|unki|unke|iska|iski|iske|"
     r"humne|tumne|usne|inhone|unhone|bataya|bola|bolte|kaha|kahte|"
+    r"galat|dosto|karo|sabhi|naya|nayi|naye|"
     r"milakar|peene|khane|bhejne|jayega|jaayega|jayenge|ailan|ghoshna|"
     r"rupaye|paise|dawa|ilaj|bimari|insaan|duniya|khatra|khatam|hamesha|"
     r"subah|raat|paani|pani|haldi|garam|chhupayi|chhupaya|pradhanmantri|mantri|jari|jaari)\b",
@@ -91,9 +93,9 @@ _HINGLISH_CUES_RE = re.compile(
 )
 
 # Tier 2: Strictly lowercase short Romanized Hindi postpositions/pronouns
-# (case-sensitive so English acronyms like NE/SE/PE/KO never false-trigger)
+# (case-sensitive so English acronyms like NE/SE/PE/KO/PaaS never false-trigger)
 _HINGLISH_PARTICLES_RE = re.compile(
-    r"\b(?:ne|ko|ke|ki|ka|se|pe|yeh|woh)\b"
+    r"\b(?:ne|ko|ke|ki|ka|se|pe|paas|yeh|woh)\b"
 )
 
 
@@ -101,10 +103,11 @@ def _is_multilingual_or_hinglish(text: str) -> bool:
     """Detect Devanagari / non-Latin alphabetic scripts or strong Hinglish cues to route to XLM-RoBERTa."""
     if not text:
         return False
-    alpha_chars = [c for c in text if c.isalpha()]
-    if alpha_chars:
-        non_ascii_alpha = sum(1 for c in alpha_chars if ord(c) > 127)
-        if (non_ascii_alpha / len(alpha_chars)) >= 0.12:
+    # Include Indic vowel signs (Mn/Mc) so Devanagari/Telugu/Gujarati matras are not undercounted
+    script_chars = [c for c in text if c.isalpha() or unicodedata.category(c) in ("Mn", "Mc")]
+    if script_chars:
+        non_ascii_script = sum(1 for c in script_chars if ord(c) > 127)
+        if (non_ascii_script / len(script_chars)) >= 0.12:
             return True
     cue_hits = len(_HINGLISH_CUES_RE.findall(text))
     if cue_hits >= 2:
@@ -546,7 +549,7 @@ def _infer_single_probs(
     text: str,
     max_len: int,
     temperature: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple["torch.Tensor", "torch.Tensor"]:
     """
     Fast dynamic-length forward pass for short claims, automatically upgrading
     to batched overlapping sliding-window inference for long articles (> max_len tokens).
@@ -604,28 +607,35 @@ def _infer_single_probs(
     if target_device is not None:
         inputs = {k: v.to(target_device) for k, v in inputs.items()}
 
+    fallback_to_fp32 = False
     with _infer_lock, torch.inference_mode():
         outputs = model(**inputs)
         logits = outputs.logits.float()
 
-        # Guard against FP16 overflow (NaN/Inf) on MPS/CUDA by retrying in float32 (cast both models consistently)
+        # Guard against FP16 overflow (NaN/Inf) on MPS/CUDA by retrying in float32
         if not torch.isfinite(logits).all():
-            global _use_fp16
             logger.warning("⚠️ Non-finite logits detected in FP16 inference; retrying in float32.")
             model.float()
-            if _model is not None and _model is not model:
-                try:
-                    _model.float()
-                except Exception:
-                    pass
-            if _secondary_model is not None and _secondary_model is not model:
-                try:
-                    _secondary_model.float()
-                except Exception:
-                    pass
-            _use_fp16 = False
+            fallback_to_fp32 = True
             outputs = model(**inputs)
             logits = outputs.logits.float()
+
+    # Synchronize global FP16 flag & peer model cast under consistent lock ordering (_load_lock -> _infer_lock)
+    if fallback_to_fp32:
+        with _load_lock:
+            with _infer_lock:
+                global _use_fp16
+                if _model is not None and _model is not model:
+                    try:
+                        _model.float()
+                    except Exception:
+                        pass
+                if _secondary_model is not None and _secondary_model is not model:
+                    try:
+                        _secondary_model.float()
+                    except Exception:
+                        pass
+                _use_fp16 = False
 
     if not torch.isfinite(logits).all():
         raise ValueError("Model produced non-finite (NaN/Inf) logits even in float32.")
@@ -799,8 +809,12 @@ def classify(text: str) -> Optional[dict]:
             label = "Fake" if predicted_idx == fake_idx else "Real"
         else:
             predicted_idx = int(torch.argmax(probs_cal, dim=-1).item())
-            fake_prob = float(probs_cal[0, predicted_idx].item())
             label = label_map.get(predicted_idx, "Unknown")
+            if 0 <= fake_idx < probs_cal.shape[-1]:
+                fake_prob = float(probs_cal[0, fake_idx].item())
+            else:
+                pred_prob = float(probs_cal[0, predicted_idx].item())
+                fake_prob = (1.0 - pred_prob) if str(label).lower() == "real" else pred_prob
         confidence = float(probs_cal[0, predicted_idx].item())
         confidence_raw = float(probs_raw[0, predicted_idx].item())
         if not (math.isfinite(confidence) and math.isfinite(fake_prob)):

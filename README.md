@@ -6,7 +6,7 @@
 ![Ensemble Params](https://img.shields.io/badge/ML%20Ensemble-915.25M%20Params-6366F1?style=flat-square)
 ![Holdout Accuracy](https://img.shields.io/badge/Holdout%20Accuracy-96.75%25-10B981?style=flat-square)
 ![ECE Calibration](https://img.shields.io/badge/ECE-0.0087%20(Calibrated)-0EA5E9?style=flat-square)
-![Tests](https://img.shields.io/badge/Pytest-355%20Passed%20(10%20Suites)-22C55E?style=flat-square&logo=pytest&logoColor=white)
+![Tests](https://img.shields.io/badge/Pytest-434%20Passed%20(12%20Suites)-22C55E?style=flat-square&logo=pytest&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Hardened%20Non--Root-2496ED?style=flat-square&logo=docker&logoColor=white)
 
 > **An enterprise-grade, multi-signal fake news detection, visual forensics, and real-time fact-checking platform.**  
@@ -144,6 +144,11 @@ Evaluated on **`1,998` completely unseen holdout samples** (`models/holdout_eval
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `models/roberta_fakenews` | English Specialist | `355.36M` | `96.13%` | `96.13%` | `95.80%` | `0.9936` | `0.0082` | `0.7441` | `0.50` |
 | `models/xlm_roberta_fakenews` | Multilingual / Indic | `559.89M` | `96.40%` | `96.40%` | `95.47%` | `0.9954` | `0.0059` | `0.7404` | `0.50` |
+
+### Known Limitations (Honest Scope)
+- **Out-of-Distribution (OOD) Style Shift (`ood_eval.py`):** While in-distribution unseen holdout accuracy is **`96.75%`** (`n = 1,998`), standalone ML accuracy on the 72-claim adversarial OOD / style-perturbation suite (`models/ood_eval_report.json`) is **`61.1%`**, showing sensitivity to sensationalized true headlines and neutral-sounding fabricated claims when web search is absent. At runtime, FNDS mitigates this via live search grounding (`retriever.py`), the `fusion.py` style-shortcut confidence discount guardrail (`style_discounted`), and capping 0-source AI-knowledge fallbacks at `WEAK`.
+- **Supported Languages:** Deployed weights are validated for **English** and **Hindi / Hinglish / Indic** scripts; other languages fall back to XLM-RoBERTa zero-shot transfer plus live web grounding.
+- **Playwright Chromium Optionality:** Local runs without `playwright install chromium` automatically fall back to `trafilatura` for static HTML extraction; Docker builds bundle Chromium (`--disable-dev-shm-usage`, optional `FNDS_PLAYWRIGHT_NO_SANDBOX=1` for restricted containers).
 
 ---
 
@@ -402,7 +407,7 @@ FNDS is engineered with defense-in-depth verified by dedicated security regressi
 
 ## 11. Automated Testing & CI/CD
 
-Run the full automated verification suite (**355 tests across 10 suites**):
+Run the full automated verification suite (**434 passing tests across 12 suites**, plus 2 optional Playwright browser E2E smoke tests):
 
 ```bash
 ./venv/bin/pytest -q
@@ -420,6 +425,8 @@ Run the full automated verification suite (**355 tests across 10 suites**):
 | `tests/test_cache.py` | SHA-256 cache keying, TTL expiration, model-version cache invalidation |
 | `tests/test_sanitizer.py` | Input sanitization, XSS/SQLi neutralization, public URL allowlisting |
 | `tests/test_security.py` | SSRF bypass matrix, prompt-injection nonce wrapping, secret redaction, CSP/SRI, auth/CSRF, host permissions |
+| `tests/test_audit_regressions.py` | End-to-end audit regressions: fusion guardrails, Jaccard dedup, feedback conflict checks, CSP, WS/IP caps, UI markup |
+| `tests/test_frontend_e2e.py` | Playwright browser UI smoke tests: dark-mode no-FOUC, progress bar geometry, modal focus trap, mobile drawer |
 
 **GitHub Actions CI (`.github/workflows/ci.yml`):** Automatically runs on every push/PR to `main`/`master` with Python `3.12`, CPU PyTorch, full `py_compile` syntax validation across all 14 Python modules, and `pytest -q` offline (zero API keys required).
 
@@ -441,17 +448,17 @@ FNDS/
 ├── sanitizer.py                      # SSRF, XSS, SQLi, MIME & prompt-injection defense utilities
 ├── eval.py                           # Reproducible local holdout benchmark CLI
 ├── check_apis.py                     # Cloud LLM provider connectivity & health diagnostic CLI
-├── frontend/                         # Neo-Glass Intelligence Canvas SPA (index.html, script.js, style.css)
+├── frontend/                         # Neo-Glass Intelligence Canvas SPA (index.html, theme-init.js, script.js, style.css)
 ├── models/                           # Active V5 Option A Ensemble (gitignored binaries)
 │   ├── roberta_fakenews/             # V5 RoBERTa-Large (355.36M, safetensors)
 │   ├── xlm_roberta_fakenews/         # V5 XLM-RoBERTa-Large (559.89M, safetensors)
-│   ├── ensemble_config.json          # Language-aware weighting (50/50 EN, 10/90 Indic)
+│   ├── ensemble_config.json          # Language-aware weighting (75/25 EN, 0/100 Indic)
 │   ├── temperature.json              # Primary L-BFGS temperature scaling (T = 0.7441)
 │   ├── optimal_threshold.json        # Primary F1-tuned decision threshold (tau = 0.50)
 │   ├── eval_report.json              # Local MPS FP16 benchmark report (n = 1,998)
 │   └── holdout_eval.jsonl            # Frozen 1,998-sample unseen holdout & retrain anchor
 ├── training_scripts_backup/          # V5 Colab L4 notebook, dataset builder & universal LoRA trainer
-├── tests/                            # 10 automated pytest suites (355 passing tests)
+├── tests/                            # 12 automated pytest suites (434 passing tests + 2 Playwright E2E)
 ├── .github/workflows/ci.yml          # GitHub Actions CI pipeline
 ├── Dockerfile                        # Hardened non-root production container
 ├── .env.example                      # Safe configuration template
@@ -482,7 +489,7 @@ FNDS/
 - **Phases 4–7 (Hybrid Intelligence):** Multimodal claim/image extraction, SHA-256 caching, live search grounding + deep scraping + AI knowledge fallback, dual-encoder ML inference, 6-case Bayesian fusion, and anti-poisoning retraining.
 - **Phases 8–11 (V5 Option A Upgrade, Security & Natural Synthesis):**
   - Evolved from single V2 `RoBERTa-Large` (355M, 7 original corpora) → V4 → **V5 Option A `915.25M` Dual-Encoder Ensemble** trained on Google Colab Pro L4 GPU (`96.55%` holdout accuracy, `0.0195` ECE, 13 datasets total across V2–V5).
-  - Migrated to 100% free-tier cloud LLM/Vision stack (`Groq` + `Gemini` + `OpenCode Zen`), added **8 adaptive natural-tone synthesis profiles**, multi-conversation concurrency, full OWASP/SSRF/CSP security hardening, Docker + GitHub CI, and **355/355 passing automated tests**.
+  - Migrated to 100% free-tier cloud LLM/Vision stack (`Groq` + `Gemini` + `OpenCode Zen`), added **8 adaptive natural-tone synthesis profiles**, multi-conversation concurrency, full OWASP/SSRF/CSP security hardening, Docker + GitHub CI, and **434 passing automated tests** (+ 2 optional Playwright UI smoke tests).
 
 ---
 

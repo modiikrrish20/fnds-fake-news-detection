@@ -57,6 +57,10 @@ requirements-dev.txt
 run.sh
 run.bat
 *.md
+*.pptx
+eval.py
+ood_eval.py
+check_apis.py
 *.zip
 *.tar
 *.tar.gz

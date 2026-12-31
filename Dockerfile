@@ -14,6 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CONFIG_HOME=/app/data/.config \
     AUTO_RETRAIN_ENABLED=false \
     ENABLE_API_DOCS=false \
+    MAX_WS_PAYLOAD_BYTES=65536 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
@@ -27,11 +28,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
-# Install CPU-only PyTorch wheel + runtime Python dependencies + Playwright Chromium
+# Install CPU-only PyTorch wheel first, then runtime Python dependencies from PyPI + Playwright Chromium
 COPY --chown=root:root requirements.txt /app/requirements.txt
 RUN pip install --upgrade pip && \
     pip install "torch>=2.6.0" --index-url https://download.pytorch.org/whl/cpu && \
-    pip install --extra-index-url https://download.pytorch.org/whl/cpu -r /app/requirements.txt && \
+    pip install -r /app/requirements.txt && \
     playwright install --with-deps chromium && \
     chmod -R a+rX /ms-playwright && \
     rm -rf /var/lib/apt/lists/*
@@ -48,7 +49,7 @@ USER fnds
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=45s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
     CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-8000}/healthz" || exit 1'
 
-CMD ["sh", "-c", "exec uvicorn main:app --host \"${HOST:-0.0.0.0}\" --port \"${PORT:-8000}\" --ws-max-size 65536"]
+CMD ["sh", "-c", "exec uvicorn main:app --host \"${HOST:-0.0.0.0}\" --port \"${PORT:-8000}\" --proxy-headers --ws-max-size \"${MAX_WS_PAYLOAD_BYTES:-65536}\""]

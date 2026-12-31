@@ -61,8 +61,78 @@ _MAX_REDIRECT_HOPS = 5
 _MAX_TOTAL_FETCH_SECONDS = max(TRAFILATURA_TIMEOUT_SECONDS + 1.0, 5.0)
 _ALLOWED_FETCH_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
 _PLAYWRIGHT_ALLOWED_RESOURCE_TYPES = frozenset({"document", "script", "xhr", "fetch"})
+_PLAYWRIGHT_MAX_CONCURRENCY = 2
+_playwright_sem: asyncio.Semaphore | None = None
+_playwright_sem_loop: asyncio.AbstractEventLoop | None = None
+
+_shared_http_client = None
+_shared_http_loop: asyncio.AbstractEventLoop | None = None
+_shared_http_cls = None
+
+
+class _PreflightNetworkError(ValueError):
+    """Raised when redirect pre-flight fails closed due to network/WAF/TLS errors (distinct from SSRF blocks)."""
+
+
+def _get_playwright_sem() -> asyncio.Semaphore:
+    """Return a per-event-loop semaphore capping concurrent Playwright contexts."""
+    global _playwright_sem, _playwright_sem_loop
+    loop = asyncio.get_running_loop()
+    if _playwright_sem is None or _playwright_sem_loop is not loop:
+        _playwright_sem = asyncio.Semaphore(_PLAYWRIGHT_MAX_CONCURRENCY)
+        _playwright_sem_loop = loop
+    return _playwright_sem
+
+
+async def close_http_client() -> None:
+    """Close the shared httpx.AsyncClient cleanly on app shutdown."""
+    global _shared_http_client, _shared_http_loop, _shared_http_cls
+    client = _shared_http_client
+    _shared_http_client = None
+    _shared_http_loop = None
+    _shared_http_cls = None
+    if client is not None:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
+def _get_shared_http_client(httpx_mod):
+    """
+    Reuse a module-level httpx.AsyncClient on the current event loop (avoids reloading
+    certifi PEM bundles on every request). Returns (client, should_close).
+    Respects monkeypatched httpx.AsyncClient in unit tests.
+    """
+    global _shared_http_client, _shared_http_loop, _shared_http_cls
+    loop = asyncio.get_running_loop()
+    # If tests monkeypatched httpx.AsyncClient, always instantiate a fresh temporary client
+    if _shared_http_cls is not None and httpx_mod.AsyncClient is not _shared_http_cls:
+        return None, True
+    if getattr(httpx_mod.AsyncClient, "__module__", "") != "httpx":
+        return None, True
+    if (
+        _shared_http_client is not None
+        and not getattr(_shared_http_client, "is_closed", False)
+        and _shared_http_loop is loop
+    ):
+        return _shared_http_client, False
+    _shared_http_cls = httpx_mod.AsyncClient
+    _shared_http_loop = loop
+    _shared_http_client = httpx_mod.AsyncClient(
+        follow_redirects=False,
+        trust_env=False,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; FNDS-FactChecker/1.0)",
+            "Accept-Encoding": "identity",
+        },
+        limits=httpx_mod.Limits(max_connections=20, max_keepalive_connections=10),
+    )
+    return _shared_http_client, False
 _SEARCH_OPERATOR_RE = re.compile(
-    r"\b(?:site|inurl|allinurl|intitle|allintitle|filetype|ext|cache|related|define):\S+",
+    r"(?:^|\s)(?:site|inurl|allinurl|intitle|allintitle|inbody|intext|allintext|filetype|ext|cache|related|define|region):\S+"
+    r"|(?:^|\s)![a-zA-Z0-9_]+"
+    r"|(?:^|\s)-\S+",
     re.IGNORECASE,
 )
 
@@ -75,8 +145,8 @@ DEFAULT_GEMINI_BASE_URL = extractor.DEFAULT_GEMINI_BASE_URL
 
 
 def _strip_search_operators(query: str) -> str:
-    """Strip search-engine operators (site:, inurl:, filetype:, etc.) to prevent retrieval poisoning."""
-    cleaned = _SEARCH_OPERATOR_RE.sub("", query or "")
+    """Strip search-engine operators (site:, inurl:, -exclusions, !bangs, etc.) to prevent retrieval poisoning."""
+    cleaned = _SEARCH_OPERATOR_RE.sub(" ", query or "")
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -273,7 +343,9 @@ async def verify_claim(
         url = (r.get("href") or r.get("link") or "").strip()
         title = (r.get("title") or "").strip()
         snippet = (r.get("body") or r.get("snippet") or "").strip()
-        if url:
+        parsed_u = urlparse(url) if url else None
+        is_http_url = bool(parsed_u and parsed_u.scheme.lower() in ("http", "https") and parsed_u.netloc)
+        if is_http_url:
             raw_sources.append({"url": url, "title": title, "snippet": snippet})
         if snippet:
             snippets.append(snippet)
@@ -287,14 +359,37 @@ async def verify_claim(
         if urls_to_extract:
             full_articles = await _extract_deep_articles(urls_to_extract, browser)
 
-    # ── Step 4: Build evidence text (prioritize deep-extracted article passages over short snippets) ──
+    # Drop SSRF-blocked URLs from returned sources so they aren't persisted or counted as evidence
+    blocked_urls = {
+        str(art.get("url") or "")
+        for art in full_articles
+        if art.get("method") == "blocked" and art.get("url")
+    }
+    if blocked_urls:
+        sources = [s for s in sources if s.get("url") not in blocked_urls]
+        source_credibility = credibility.summarize_sources(sources)
+        snippets = [str(s.get("snippet") or "").strip() for s in sources if str(s.get("snippet") or "").strip()]
+
+    # ── Step 4: Build evidence text (at most 1 passage per source URL so NLI never double-counts) ──
     evidence_texts = []
+    covered_urls: set[str] = set()
     for art in full_articles:
         if art.get("text"):
             relevant = _extract_relevant_sentences(claim_text, art["text"], max_chars=1500)
             if relevant:
                 evidence_texts.append(relevant)
-    evidence_texts.extend(snippets)
+                if art.get("url"):
+                    covered_urls.add(str(art["url"]))
+    for src in sources:
+        s_url = str(src.get("url") or "").strip()
+        s_snip = str(src.get("snippet") or "").strip()
+        if s_snip and (not s_url or s_url not in covered_urls):
+            evidence_texts.append(s_snip)
+            if s_url:
+                covered_urls.add(s_url)
+    # Fallback for raw snippets without matching source URLs
+    if not evidence_texts and snippets:
+        evidence_texts.extend(snippets)
     evidence_texts = _deduplicate_evidence(evidence_texts)
 
     # ── Step 5: LLM Full Verdict (Web-grounded when sources exist; AI Knowledge Fact-Check if web search returned 0 results) ──
@@ -373,8 +468,10 @@ async def verify_claim(
     # ── Step 6: Proportionally clamp counts against retrieved sources (anti-prompt-injection) ──
     source_count = len(sources)
     supports_count, contradicts_count = _scale_evidence_counts(supports_count, contradicts_count, source_count)
+    evidence_origin = "ai_knowledge" if ai_knowledge_verified else ("web" if source_count > 0 else "none")
     if ai_knowledge_verified and stance in ("SUPPORTS", "CONTRADICTS") and confidence >= 0.72:
-        evidence_level = "MODERATE"
+        # Cap 0-source parametric AI knowledge checks at WEAK so they cannot falsely override ML as "web sources"
+        evidence_level = "WEAK"
     else:
         evidence_level = classify_evidence_level(
             source_count=source_count,
@@ -395,6 +492,7 @@ async def verify_claim(
         "claim": claim_text,
         "stance": stance,
         "evidence_level": evidence_level,
+        "evidence_origin": evidence_origin,
         "conclusion": conclusion,
         "sources": sources[:MAX_SOURCES],
         "source_count": source_count,
@@ -496,12 +594,12 @@ async def _generate_search_query(claim: str) -> str:
 
         elif prov == "gemini":
             gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-            gemini_model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+            gemini_model = extractor._env_str("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
             if not gemini_key or _is_provider_cooled_down(f"gemini:{gemini_model}"):
                 continue
             try:
                 client = extractor._get_openai_client(
-                    os.getenv("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).strip(),
+                    extractor._env_str("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL),
                     gemini_key,
                     LLM_TIMEOUT_SECONDS,
                 )
@@ -523,8 +621,8 @@ async def _generate_search_query(claim: str) -> str:
 
         elif prov == "zen":
             zen_key = os.getenv("OPENCODE_ZEN_API_KEY", "").strip()
-            zen_base = os.getenv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1").strip()
-            muse_model = os.getenv("MUSE_MODEL", os.getenv("DEEPSEEK_MODEL", DEFAULT_MUSE_MODEL)).strip()
+            zen_base = extractor._env_str("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1")
+            muse_model = extractor._env_str("MUSE_MODEL", extractor._env_str("DEEPSEEK_MODEL", DEFAULT_MUSE_MODEL))
             if not zen_key or _is_provider_cooled_down(f"zen:{muse_model}"):
                 continue
             try:
@@ -602,7 +700,7 @@ async def _duckduckgo_search(query: str) -> list[dict]:
             with DDGS(timeout=4) as ddgs:
                 return list(ddgs.text(query, max_results=MAX_SEARCH_RESULTS))
         except Exception as e:
-            logger.error(f"DuckDuckGo search failed: {e}")
+            logger.error(f"DuckDuckGo search failed: {sanitizer.redact_secrets(str(e))}")
             return []
 
     try:
@@ -610,107 +708,110 @@ async def _duckduckgo_search(query: str) -> list[dict]:
         logger.info(f"🔍 DuckDuckGo returned {len(results)} results for: {query[:50]}...")
         return results
     except Exception as e:
-        logger.error(f"DuckDuckGo search error/timeout: {e}")
+        logger.error(f"DuckDuckGo search error/timeout: {sanitizer.redact_secrets(str(e))}")
         return []
 
 
 # ── Evidence Text Utilities ──────────────────────────────────────────────────
 
+_ABBREV_DOT_RE = re.compile(
+    r"\b(?:Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|No|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.",
+    re.IGNORECASE,
+)
+
+
 def _extract_relevant_sentences(claim: str, article_text: str, max_chars: int = 1500) -> str:
     """
     Extract the most relevant sentences from an article based on keyword overlap
-    with the claim. Instead of blindly taking the first N characters (which may be
-    cookie banners, author bios, or navigation text), this scores each sentence by
-    how many meaningful claim keywords it contains and returns the top-scoring ones.
+    with the claim, preserving original document reading order.
     """
     if not article_text or not article_text.strip():
         return ""
 
-    # Extract meaningful keywords from the claim (skip stopwords and short words)
-    stopwords = {
-        'is', 'from', 'to', 'and', 'after', 'before', 'not', 'the', 'a', 'an',
-        'of', 'in', 'for', 'on', 'with', 'at', 'by', 'am', 'pm', 'as', 'well',
-        'between', 'or', 'that', 'this', 'it', 'be', 'are', 'was', 'were', 'been',
-        'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
-        'could', 'should', 'may', 'might', 'can', 'shall', 'than', 'also', 'but',
-        'if', 'so', 'no', 'yes', 'its', 'their', 'they', 'them', 'we', 'our',
-        'you', 'your', 'he', 'she', 'his', 'her', 'about', 'more', 'most', 'such',
-        'each', 'every', 'all', 'any', 'both', 'few', 'other', 'some', 'into',
+    # Keep meaningful 2-char uppercase acronyms / numeric tokens (US, UK, AI, 5G, 80) while skipping stopwords
+    claim_words = {
+        w.lower()
+        for w in re.findall(r"\b\w+\b", claim)
+        if w.lower() not in _STOPWORDS
+        and (
+            len(w) > 2
+            or (len(w) == 2 and (w.isupper() or any(ch.isdigit() for ch in w)))
+        )
     }
-    claim_words = set(
-        w.lower() for w in re.findall(r'\b\w+\b', claim)
-        if w.lower() not in stopwords and len(w) > 2
-    )
 
     if not claim_words:
         return article_text[:max_chars]
 
-    # Split article into sentences
-    sentences = re.split(r'(?<=[.!?])\s+', article_text)
+    # Protect common abbreviations before splitting on sentence boundaries or newlines/bullets
+    protected = _ABBREV_DOT_RE.sub(lambda m: m.group(0).replace(".", "\x00"), article_text)
+    raw_sentences = re.split(r"(?<=[.!?])\s+|\n+(?:[-•*]\s*)?", protected)
+    sentences = [s.replace("\x00", ".").strip() for s in raw_sentences if s and s.strip()]
 
     # Score each sentence by keyword overlap
-    scored = []
+    scored: list[tuple[int, int, str]] = []
     for i, sent in enumerate(sentences):
-        sent = sent.strip()
         if len(sent) < 20:  # Skip very short fragments
             continue
-        sent_words = set(w.lower() for w in re.findall(r'\b\w+\b', sent))
+        sent_words = {w.lower() for w in re.findall(r"\b\w+\b", sent)}
         overlap = len(claim_words & sent_words)
-        # Use (overlap, -original_position) so ties preserve reading order
-        scored.append((overlap, -i, sent))
+        scored.append((overlap, i, sent))
 
-    # Sort by relevance score descending, then by original order
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    # Sort by relevance score descending, then by original order ascending
+    scored.sort(key=lambda x: (-x[0], x[1]))
 
-    # Collect top sentences within char budget
-    result = []
+    # Collect top sentences within char budget (skip oversized sentences via continue so shorter relevant ones still fit)
+    selected: list[tuple[int, str]] = []
     total_chars = 0
-    for score, _, sent in scored:
+    for score, orig_idx, sent in scored:
         if score == 0:
-            break  # No more relevant sentences
-        if total_chars + len(sent) > max_chars:
-            if not result:  # Include at least one sentence even if long
-                result.append(sent[:max_chars])
             break
-        result.append(sent)
+        if total_chars + len(sent) > max_chars:
+            if not selected:
+                selected.append((orig_idx, sent[:max_chars]))
+                total_chars = max_chars
+                break
+            continue
+        selected.append((orig_idx, sent))
         total_chars += len(sent) + 1
 
-    if not result:
-        # Fallback: no keyword matches found, take the first max_chars
+    if not selected:
         return article_text[:max_chars]
 
-    return " ".join(result)
+    # Restore original document reading order
+    selected.sort(key=lambda x: x[0])
+    return " ".join(sent for _, sent in selected)
 
 
 def _deduplicate_evidence(evidence_texts: list[str], similarity_threshold: float = 0.6) -> list[str]:
     """
-    Remove near-duplicate evidence snippets to prevent the NLI model from
-    double-counting the same information. Two snippets are considered duplicates
-    if they share more than `similarity_threshold` of their words.
+    Remove near-duplicate evidence snippets using Jaccard similarity with pre-computed
+    word sets (O(N) tokenization; prevents a long passage from swallowing a short
+    contradicting snippet from a different source).
     """
     if len(evidence_texts) <= 1:
         return [t for t in evidence_texts if t and t.strip()]
 
     unique: list[str] = []
+    unique_word_sets: list[set[str]] = []
     for text in evidence_texts:
         if not text or not text.strip():
             continue
-        text_words = set(w.lower() for w in re.findall(r'\b\w+\b', text) if len(w) > 2)
+        text_words = {w.lower() for w in re.findall(r"\b\w+\b", text) if len(w) > 2}
         dup_idx = -1
-        for i, existing in enumerate(unique):
-            existing_words = set(w.lower() for w in re.findall(r'\b\w+\b', existing) if len(w) > 2)
+        for i, existing_words in enumerate(unique_word_sets):
             if not text_words or not existing_words:
                 continue
-            overlap = len(text_words & existing_words)
-            smaller = min(len(text_words), len(existing_words))
-            if smaller > 0 and (overlap / smaller) > similarity_threshold:
+            union_len = len(text_words | existing_words)
+            if union_len > 0 and (len(text_words & existing_words) / union_len) > similarity_threshold:
                 dup_idx = i
                 break
         if dup_idx == -1:
             unique.append(text)
+            unique_word_sets.append(text_words)
         elif len(text) > len(unique[dup_idx]):
             # Prefer the richer/longer deep-extracted article passage over a short snippet
             unique[dup_idx] = text
+            unique_word_sets[dup_idx] = text_words
 
     return unique
 
@@ -867,6 +968,48 @@ async def _classify_stance_nli(claim: str, evidence_texts: list[str]) -> dict:
         }
 
 
+def _parse_llm_verdict_json(raw_text: str) -> dict | None:
+    """
+    Unified LLM verdict JSON extractor: strips <think> tags and code fences, then runs
+    direct json.loads -> json_repair -> iterative brace extraction.
+    Requires a valid 'stance' field so error/unrelated JSON objects never abort provider fallbacks.
+    """
+    import json as json_mod
+
+    cleaned = extractor._strip_think_tags(raw_text or "")
+    if "```" in cleaned:
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.MULTILINE | re.IGNORECASE)
+        cleaned = re.sub(r"\s*```\s*$", "", cleaned, flags=re.MULTILINE).strip()
+    if not cleaned:
+        return None
+
+    def _has_valid_stance(obj) -> bool:
+        if not isinstance(obj, dict) or "stance" not in obj:
+            return False
+        st = str(obj.get("stance") or "").strip().upper()
+        return st in ("SUPPORTS", "CONTRADICTS", "INCONCLUSIVE")
+
+    try:
+        obj = json_mod.loads(cleaned)
+        if _has_valid_stance(obj):
+            return obj
+    except (json_mod.JSONDecodeError, ValueError):
+        pass
+
+    try:
+        from json_repair import repair_json  # type: ignore[import]
+        repaired = repair_json(cleaned, return_objects=True)
+        if _has_valid_stance(repaired):
+            return repaired
+    except Exception:
+        pass
+
+    extracted = extractor.extract_first_json_dict(cleaned, required_keys=("stance",))
+    if _has_valid_stance(extracted):
+        return extracted
+    return None
+
+
 # ── LLM Full Verdict (Nemotron 3 Ultra / DeepSeek V4 Flash) ──────────────────
 
 async def _llm_full_verdict(
@@ -948,52 +1091,70 @@ async def _llm_full_verdict(
         provider_label = f"DeepSeek ({model})"
         client = extractor._get_openai_client(zen_base, zen_key, LLM_TIMEOUT_SECONDS)
 
-    # Build evidence context with randomized-nonce untrusted-data boundaries (blocks XML tag breakout)
+    # Build evidence context with randomized-nonce untrusted-data boundaries (blocks XML tag breakout).
+    # Pair deep-extracted articles with remaining unscraped source snippets (accurate per-source URL/tier).
     active_articles = [art for art in full_articles if art.get("text") and art["text"].strip()]
-    evidence_context = ""
-    article_count = len(active_articles)
-    if active_articles:
-        per_article_budget = max(1500, 12500 // article_count)
-        for i, art in enumerate(active_articles):
-            art_url = str(art.get("url") or "unknown")
-            dom_meta = credibility.score_domain(art_url)
-            tier_tag = dom_meta["credibility_tier"].upper()
-            evidence_context += "\n" + sanitizer.wrap_untrusted_prompt_data(
-                art["text"],
-                tag_name="untrusted_source",
-                max_chars=per_article_budget,
-                attrs={
-                    "index": str(i + 1),
-                    "url": art_url[:80],
-                    "tier": tier_tag,
-                    "credibility": f"{dom_meta['credibility_score']:.2f}",
-                },
-            ) + "\n"
+    evidence_entries: list[tuple[str, dict[str, str]]] = []
+    seen_article_urls: set[str] = set()
 
-    # If no articles were extracted, fall back to snippets (preserving source credibility metadata when available)
-    if not evidence_context.strip() and evidence_texts:
-        per_snippet_budget = max(800, 10000 // max(min(len(evidence_texts), 5), 1))
-        src_list = sources or []
-        for i, snippet in enumerate(evidence_texts[:5]):
-            attrs = {"index": str(i + 1), "type": "snippet"}
-            if i < len(src_list) and isinstance(src_list[i], dict):
-                s_url = str(src_list[i].get("url") or "")
-                if s_url:
-                    dom_meta = credibility.score_domain(s_url)
-                    attrs["url"] = s_url[:80]
-                    attrs["tier"] = dom_meta["credibility_tier"].upper()
-                    attrs["credibility"] = f"{dom_meta['credibility_score']:.2f}"
-            evidence_context += "\n" + sanitizer.wrap_untrusted_prompt_data(
-                snippet,
-                tag_name="untrusted_source",
-                max_chars=per_snippet_budget,
-                attrs=attrs,
-            ) + "\n"
+    for art in active_articles[:5]:
+        art_url = str(art.get("url") or "unknown")
+        if art_url != "unknown":
+            seen_article_urls.add(art_url)
+        dom_meta = credibility.score_domain(art_url)
+        evidence_entries.append((
+            art["text"],
+            {
+                "url": art_url[:80],
+                "tier": dom_meta["credibility_tier"].upper(),
+                "credibility": f"{dom_meta['credibility_score']:.2f}",
+            },
+        ))
 
-    if not evidence_context.strip():
+    # Supplement with snippets from sources whose full article wasn't extracted (prevents dropping
+    # paywalled authoritative outlets like Reuters/NYT when 1 random blog succeeded).
+    src_list = sources or []
+    for src in src_list:
+        if len(evidence_entries) >= 5:
+            break
+        if not isinstance(src, dict):
+            continue
+        s_url = str(src.get("url") or "").strip()
+        s_snip = str(src.get("snippet") or "").strip()
+        if not s_snip or (s_url and s_url in seen_article_urls):
+            continue
+        if s_url:
+            seen_article_urls.add(s_url)
+        attrs: dict[str, str] = {"type": "snippet"}
+        if s_url:
+            dom_meta = credibility.score_domain(s_url)
+            attrs["url"] = s_url[:80]
+            attrs["tier"] = dom_meta["credibility_tier"].upper()
+            attrs["credibility"] = f"{dom_meta['credibility_score']:.2f}"
+        evidence_entries.append((s_snip, attrs))
+
+    # Final fallback when callers supply raw evidence_texts without per-source snippets
+    if not evidence_entries and evidence_texts:
+        for snippet in evidence_texts[:5]:
+            if snippet and str(snippet).strip():
+                evidence_entries.append((str(snippet), {"type": "snippet"}))
+
+    if not evidence_entries:
         return None
 
-    source_upper_bound = max(article_count, min(len(evidence_texts), 5), 1)
+    presented_source_count = len(evidence_entries)
+    per_entry_budget = max(800, 12500 // presented_source_count)
+    evidence_context = ""
+    for i, (entry_text, attrs) in enumerate(evidence_entries):
+        entry_attrs = {"index": str(i + 1), **attrs}
+        evidence_context += "\n" + sanitizer.wrap_untrusted_prompt_data(
+            entry_text,
+            tag_name="untrusted_source",
+            max_chars=per_entry_budget,
+            attrs=entry_attrs,
+        ) + "\n"
+
+    source_upper_bound = presented_source_count
     wrapped_claim = sanitizer.wrap_untrusted_prompt_data(claim, tag_name="untrusted_claim", max_chars=1000)
     prompt = (
         f"You are a strict, evidence-based professional fact-checker. Analyze whether the following {source_upper_bound} "
@@ -1015,7 +1176,7 @@ async def _llm_full_verdict(
     )
 
     try:
-        logger.info(f"🧠 [{provider_label}] Analyzing {article_count} sources for claim: '{claim[:60]}'...")
+        logger.info(f"🧠 [{provider_label}] Analyzing {presented_source_count} sources for claim: '{claim[:60]}'...")
 
         create_kwargs = dict(
             model=model,
@@ -1055,36 +1216,9 @@ async def _llm_full_verdict(
             logger.warning(f"[{provider_label}] Empty or null response from API")
             return None
 
-        # Strip closed or unclosed <think>...</think> blocks
-        result_text = extractor._strip_think_tags(result_text)
+        parsed = _parse_llm_verdict_json(result_text)
 
-        # Strip markdown code fences if present
-        if "```" in result_text:
-            result_text = re.sub(r'```(?:json)?\s*', '', result_text)
-            result_text = result_text.replace('```', '').strip()
-
-        # Parse JSON safely using direct load → json_repair → iterative brace-balanced fallback
-        parsed = None
-        try:
-            obj = json_mod.loads(result_text)
-            if isinstance(obj, dict):
-                parsed = obj
-        except (json_mod.JSONDecodeError, ValueError):
-            pass
-
-        if parsed is None:
-            try:
-                from json_repair import repair_json  # type: ignore[import]
-                repaired = repair_json(result_text, return_objects=True)
-                if isinstance(repaired, dict) and repaired:
-                    parsed = repaired
-            except Exception:
-                pass
-
-        if parsed is None:
-            parsed = extractor.extract_first_json_dict(result_text, required_keys=("stance", "conclusion"))
-
-        if isinstance(parsed, dict) and ("stance" in parsed or "conclusion" in parsed):
+        if isinstance(parsed, dict) and "stance" in parsed:
             stance = str(parsed.get("stance") or "INCONCLUSIVE").upper()
             if stance not in ("SUPPORTS", "CONTRADICTS", "INCONCLUSIVE"):
                 stance = "INCONCLUSIVE"
@@ -1250,24 +1384,7 @@ async def _llm_knowledge_fact_check(claim: str) -> dict | None:
             raw = extractor._extract_choice_content(response)
             if not raw:
                 continue
-            cleaned = extractor._strip_think_tags(raw)
-            if "```" in cleaned:
-                cleaned = re.sub(r"```(?:json)?\s*", "", cleaned).replace("```", "").strip()
-            parsed = None
-            try:
-                obj = json_mod.loads(cleaned)
-                if isinstance(obj, dict):
-                    parsed = obj
-            except (json_mod.JSONDecodeError, ValueError):
-                try:
-                    from json_repair import repair_json  # type: ignore[import]
-                    rep = repair_json(cleaned, return_objects=True)
-                    if isinstance(rep, dict):
-                        parsed = rep
-                except Exception:
-                    pass
-            if parsed is None:
-                parsed = extractor.extract_first_json_dict(cleaned, required_keys=("stance", "conclusion"))
+            parsed = _parse_llm_verdict_json(raw)
             if not isinstance(parsed, dict):
                 continue
             stance = str(parsed.get("stance") or "INCONCLUSIVE").upper()
@@ -1300,26 +1417,8 @@ async def _llm_knowledge_fact_check(claim: str) -> dict | None:
 
 
 def _is_factcheck_url(url: str) -> bool:
-    """Strictly match FACTCHECK_DOMAINS by http(s) parsed hostname (and optional path prefix)."""
-    try:
-        parsed = urlparse(url if "://" in url else f"https://{url}")
-        if (parsed.scheme or "").lower() not in ("http", "https"):
-            return False
-        host = (parsed.hostname or "").lower().strip(".")
-        path = (parsed.path or "").lower()
-    except Exception:
-        return False
-    if not host:
-        return False
-    for entry in FACTCHECK_DOMAINS:
-        if "/" in entry:
-            dom, path_pref = entry.split("/", 1)
-            if (host == dom or host.endswith("." + dom)) and path.startswith("/" + path_pref):
-                return True
-        else:
-            if host == entry or host.endswith("." + entry):
-                return True
-    return False
+    """Delegate fact-check domain/path matching to credibility.is_factcheck_url()."""
+    return credibility.is_factcheck_url(url)
 
 
 def _detect_factcheck_headline_stance(claim: str, sources: list[dict], evidence_texts: list[str]) -> dict | None:
@@ -1327,12 +1426,15 @@ def _detect_factcheck_headline_stance(claim: str, sources: list[dict], evidence_
     Analyze headlines and snippets for authoritative debunking or corroboration.
 
     Guards against false positives by requiring:
-      1. Lexical relevance overlap between the claim's key terms and each matched source
+      1. Non-empty claim tokens + lexical relevance overlap between claim and source
       2. Explicit falsity verdict terms (never generic "fact check" labels that also appear on TRUE verdicts)
-      3. Strict hostname matching for authoritative fact-check domains OR >= 2 distinct relevant sources
+      3. Negation guard before support terms (e.g. "No evidence NASA officially confirmed..." != SUPPORTS)
+      4. Strict hostname matching for authoritative fact-check domains OR >= 2 distinct relevant sources
     """
     claim_tokens = _meaningful_tokens(claim)
-    min_overlap = min(2, len(claim_tokens)) if claim_tokens else 0
+    if not claim_tokens:
+        return None
+    min_overlap = min(2, len(claim_tokens))
 
     debunk_re = re.compile(
         r"\b(?:hoax|debunked|debunk|is a hoax|is false|rated false|pants on fire|"
@@ -1343,6 +1445,10 @@ def _detect_factcheck_headline_stance(claim: str, sources: list[dict], evidence_
     support_re = re.compile(
         r"\b(?:confirms that|officially confirmed|has confirmed|"
         r"confirmed by|study finds|verified report|official announcement|rated true)\b",
+        re.IGNORECASE,
+    )
+    negation_before_re = re.compile(
+        r"\b(?:no|not|never|neither|without|denies|denied|deny|unconfirmed|refutes|refuted|no evidence(?:\s+that)?)\b",
         re.IGNORECASE,
     )
 
@@ -1362,11 +1468,16 @@ def _detect_factcheck_headline_stance(claim: str, sources: list[dict], evidence_
             continue
 
         # Must actually discuss the claim's subject
-        if min_overlap > 0 and len(claim_tokens & _meaningful_tokens(src_text)) < min_overlap:
+        if len(claim_tokens & _meaningful_tokens(src_text)) < min_overlap:
             continue
 
         has_debunk = bool(debunk_re.search(src_text))
-        has_support = bool(support_re.search(src_text))
+        support_match = support_re.search(src_text)
+        has_support = False
+        if support_match:
+            window_before = src_text[max(0, support_match.start() - 40) : support_match.start()]
+            if not negation_before_re.search(window_before):
+                has_support = True
         is_factcheck_site = _is_factcheck_url(url)
 
         if has_debunk and not has_support:
@@ -1504,21 +1615,25 @@ def _check_redirect_downgrade(prev_url: str, next_url: str) -> None:
 
 async def _safe_fetch_html_async(url: str) -> str | None:
     """
-    Async SSRF-protected webpage fetcher. Using AsyncClient ensures asyncio.wait_for
-    cleanly cancels slow-loris streams without pinning ThreadPoolExecutor worker threads.
+    Async SSRF-protected webpage fetcher. Reuses a shared AsyncClient with Accept-Encoding: identity
+    and trust_env=False to prevent gzip decompression bombs, proxy leakage, and repeated certifi reloads.
     """
     import httpx
 
     current_url = await asyncio.to_thread(sanitizer.validate_public_url, url, True, True)
     deadline = time.monotonic() + _MAX_TOTAL_FETCH_SECONDS
     timeout = httpx.Timeout(connect=4.0, read=TRAFILATURA_TIMEOUT_SECONDS, write=4.0, pool=4.0)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; FNDS-FactChecker/1.0)"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; FNDS-FactChecker/1.0)",
+        "Accept-Encoding": "identity",
+    }
 
-    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers=headers) as client:
+    async def _run_with_client(client) -> str | None:
+        nonlocal current_url
         for _ in range(_MAX_REDIRECT_HOPS + 1):
             if time.monotonic() > deadline:
                 return None
-            async with client.stream("GET", current_url) as resp:
+            async with client.stream("GET", current_url, timeout=timeout, headers=headers) as resp:
                 _verify_response_peer_ip(resp)
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("location")
@@ -1534,9 +1649,20 @@ async def _safe_fetch_html_async(url: str) -> str | None:
                     return None
                 if not _is_allowed_html_content_type(resp.headers.get("content-type")):
                     return None
+                # Reject declared oversized responses or compressed encodings before buffering
+                content_enc = (resp.headers.get("content-encoding") or "").strip().lower()
+                if content_enc and content_enc != "identity":
+                    return None
+                raw_cl = resp.headers.get("content-length")
+                if raw_cl:
+                    try:
+                        if int(raw_cl) > _MAX_FETCH_BYTES * 2:
+                            return None
+                    except ValueError:
+                        pass
                 chunks: list[bytes] = []
                 total = 0
-                async for chunk in resp.aiter_bytes(chunk_size=16384):
+                async for chunk in resp.aiter_raw(chunk_size=16384):
                     if time.monotonic() > deadline:
                         return None
                     total += len(chunk)
@@ -1545,47 +1671,84 @@ async def _safe_fetch_html_async(url: str) -> str | None:
                         break
                     chunks.append(chunk)
                 raw_bytes = b"".join(chunks)
-                encoding = resp.encoding or "utf-8"
+                # Respect explicit HTTP charset, then HTML <meta charset=...>, before falling back to UTF-8
+                ct_hdr = resp.headers.get("content-type") or ""
+                encoding = None
+                if "charset=" in ct_hdr.lower():
+                    encoding = resp.encoding
+                if not encoding:
+                    head_ascii = raw_bytes[:4096].decode("latin-1", errors="ignore")
+                    meta_m = re.search(
+                        r'<meta[^>]+charset=["\']?\s*([a-zA-Z0-9._-]+)',
+                        head_ascii,
+                        re.IGNORECASE,
+                    )
+                    if meta_m:
+                        encoding = meta_m.group(1)
+                encoding = encoding or resp.encoding or "utf-8"
                 try:
                     return raw_bytes.decode(encoding, errors="replace")
                 except LookupError:
                     return raw_bytes.decode("utf-8", errors="replace")
-    return None
+        return None
+
+    shared_client, use_temp = _get_shared_http_client(httpx)
+    if not use_temp and shared_client is not None:
+        return await _run_with_client(shared_client)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers=headers, trust_env=False) as client:
+        return await _run_with_client(client)
 
 
 async def _safe_resolve_redirects_async(url: str) -> str:
     """
     Pre-resolve HTTP 3xx redirects with strict SSRF validation on every hop before
     handing the final validated URL to Playwright. Fails closed on redirect exhaustion
-    or network/TLS errors so unverified redirect chains never reach Chromium.
+    or network/TLS/WAF errors so unverified redirect chains never reach Chromium.
     """
     import httpx
 
     current_url = await asyncio.to_thread(sanitizer.validate_public_url, url, True, True)
+    deadline = time.monotonic() + max(TRAFILATURA_TIMEOUT_SECONDS + 2.0, 8.0)
     timeout = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=3.0)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; FNDS-FactChecker/1.0)"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; FNDS-FactChecker/1.0)",
+        "Accept-Encoding": "identity",
+    }
+
+    async def _resolve_with_client(client) -> str:
+        nonlocal current_url
+        for _ in range(_MAX_REDIRECT_HOPS + 1):
+            if time.monotonic() > deadline:
+                raise _PreflightNetworkError("Redirect pre-flight failed closed: exceeded total deadline.")
+            try:
+                stream_cm = client.stream("GET", current_url, timeout=timeout, headers=headers)
+            except TypeError:
+                stream_cm = client.stream("GET", current_url)
+            async with stream_cm as resp:
+                _verify_response_peer_ip(resp)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        return current_url
+                    next_url = urljoin(current_url, loc.strip())
+                    _check_redirect_downgrade(current_url, next_url)
+                    current_url = await asyncio.to_thread(
+                        sanitizer.validate_public_url, next_url, True, True
+                    )
+                    continue
+                return current_url
+        raise ValueError(f"Too many HTTP redirects (> {_MAX_REDIRECT_HOPS}) blocked by SSRF guard.")
 
     try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers=headers) as client:
-            for _ in range(_MAX_REDIRECT_HOPS + 1):
-                async with client.stream("GET", current_url) as resp:
-                    _verify_response_peer_ip(resp)
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("location")
-                        if not loc:
-                            return current_url
-                        next_url = urljoin(current_url, loc.strip())
-                        _check_redirect_downgrade(current_url, next_url)
-                        current_url = await asyncio.to_thread(
-                            sanitizer.validate_public_url, next_url, True, True
-                        )
-                        continue
-                    return current_url
-            raise ValueError(f"Too many HTTP redirects (> {_MAX_REDIRECT_HOPS}) blocked by SSRF guard.")
+        shared_client, use_temp = _get_shared_http_client(httpx)
+        if not use_temp and shared_client is not None:
+            return await _resolve_with_client(shared_client)
+        async with httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers=headers, trust_env=False) as client:
+            return await _resolve_with_client(client)
     except ValueError:
         raise
     except Exception as exc:
-        raise ValueError(f"Redirect pre-flight failed closed: {exc}") from exc
+        raise _PreflightNetworkError(f"Redirect pre-flight failed closed: {exc}") from exc
 
 
 async def _extract_deep_articles(urls: list[str], browser=None) -> list[dict]:
@@ -1642,6 +1805,8 @@ async def _extract_deep_articles(urls: list[str], browser=None) -> list[dict]:
                     if len(text) > ARTICLE_MAX_CHARS:
                         text = text[:ARTICLE_MAX_CHARS] + "\n[...truncated]"
                     return idx, text
+            except _PreflightNetworkError as net_err:
+                logger.debug(f"Playwright pre-flight network/WAF failure for {sanitizer.redact_secrets(target_urls[idx])!r}: {net_err}")
             except ValueError as ssrf_err:
                 logger.warning(f"🚫 SSRF guard blocked Playwright URL {sanitizer.redact_secrets(target_urls[idx])!r}: {ssrf_err}")
             except Exception as e:
@@ -1690,10 +1855,14 @@ async def _extract_with_playwright(url: str, browser) -> str | None:
     """
     context = None
     page = None
-    try:
+    async with _get_playwright_sem():
+      try:
         safe_url = await _safe_resolve_redirects_async(url)
         if hasattr(browser, "new_context"):
-            context = await browser.new_context()
+            try:
+                context = await browser.new_context(service_workers="block", accept_downloads=False)
+            except TypeError:
+                context = await browser.new_context()
             page = await context.new_page()
         else:
             page = await browser.new_page()
@@ -1712,21 +1881,28 @@ async def _extract_with_playwright(url: str, browser) -> str | None:
             except ValueError:
                 await route.abort("blockedbyclient")
 
-        await page.route("**/*", _ssrf_route_guard)
-        response = await page.goto(safe_url, timeout=PLAYWRIGHT_TIMEOUT_MS, wait_until="domcontentloaded")
+        # Install route guard at context level when available (covers popups & workers too)
+        if context is not None and hasattr(context, "route"):
+            await context.route("**/*", _ssrf_route_guard)
+            if hasattr(context, "route_web_socket"):
+                async def _ws_block(ws_route):
+                    await ws_route.close(code=1008, reason="Blocked by SSRF policy")
+                await context.route_web_socket("**/*", _ws_block)
+        else:
+            await page.route("**/*", _ssrf_route_guard)
 
-        # Verify actual connected server IP (catches 3xx redirects and DNS rebinding)
-        if response is not None:
-            try:
-                server_addr = await response.server_addr()
-                if isinstance(server_addr, dict) and server_addr.get("ipAddress"):
-                    ip_obj = ipaddress.ip_address(str(server_addr["ipAddress"]).split("%", 1)[0])
-                    if sanitizer.is_blocked_ip(ip_obj):
-                        raise ValueError(f"Playwright connected to blocked non-public IP: {ip_obj}")
-            except ValueError:
-                raise
-            except Exception:
-                pass
+        response = await page.goto(safe_url, timeout=PLAYWRIGHT_TIMEOUT_MS, wait_until="domcontentloaded")
+        if response is None:
+            raise ValueError("Playwright navigation returned no top-level HTTP response (failed closed).")
+
+        # Verify actual connected server IP (catches 3xx redirects, DNS rebinding, and bracketed IPv6)
+        server_addr = await response.server_addr()
+        if not isinstance(server_addr, dict) or not server_addr.get("ipAddress"):
+            raise ValueError("Playwright failed to verify connected server IP (failed closed).")
+        raw_ip = str(server_addr["ipAddress"]).strip().strip("[]").split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if sanitizer.is_blocked_ip(ip_obj):
+            raise ValueError(f"Playwright connected to blocked non-public IP: {ip_obj}")
 
         # Re-validate final landed URL after any client/server redirects
         final_url = page.url
@@ -1756,18 +1932,28 @@ async def _extract_with_playwright(url: str, browser) -> str | None:
 
         return text if text and len(text.strip()) > 100 else None
 
-    except ValueError:
+      except ValueError:
         raise
-    except Exception as e:
+      except Exception as e:
         logger.debug(f"Playwright extraction error for {url}: {sanitizer.redact_secrets(str(e))}")
         return None
-    finally:
+      finally:
         if page:
+            if hasattr(page, "unroute_all"):
+                try:
+                    await page.unroute_all(behavior="ignoreErrors")
+                except Exception:
+                    pass
             try:
                 await page.close()
             except Exception:
                 pass
         if context:
+            if hasattr(context, "unroute_all"):
+                try:
+                    await context.unroute_all(behavior="ignoreErrors")
+                except Exception:
+                    pass
             try:
                 await context.close()
             except Exception:
@@ -1843,9 +2029,7 @@ def classify_evidence_level(
     elif stance == "CONTRADICTS":
         agreeing = contradicts_count
     else:
-        # INCONCLUSIVE — can't have strong agreement
-        if confidence >= 0.6 and source_count >= 2:
-            return "MODERATE"
+        # INCONCLUSIVE (0 supports, 0 contradicts) can never be promoted to MODERATE
         return "WEAK"
 
     # Strong evidence

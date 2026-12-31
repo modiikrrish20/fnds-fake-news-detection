@@ -105,6 +105,10 @@ CREATE INDEX IF NOT EXISTS idx_claim_cache_created_at ON claim_cache(created_at)
 @contextmanager
 def get_db():
     """Context manager for database connections with FK enforcement and busy timeout."""
+    if DB_PATH and DB_PATH != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     try:
         conn.row_factory = sqlite3.Row
@@ -411,6 +415,16 @@ def add_feedback(
         return cursor.lastrowid
 
 
+def get_session_feedback_map(session_id: str) -> dict[int, str]:
+    """Return {message_id: feedback_type} for all feedback submitted in a session."""
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT message_id, feedback_type FROM feedback WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+    return {int(r["message_id"]): str(r["feedback_type"]) for r in rows}
+
+
 def get_genuine_unused_feedback(
     min_score: float = 0.5,
     min_count: int = 20,
@@ -421,13 +435,14 @@ def get_genuine_unused_feedback(
     Get unused feedback with genuineness score above threshold.
     Applies anti-poisoning defenses with paginated scanning so excess/duplicate rows
     at the head of the queue never permanently starve newer genuine feedback:
-      - Caps batch size (max_rows) to prevent memory/CPU exhaustion
+      - Caps batch size (max_rows, raised to min_count when needed) to prevent memory/CPU exhaustion
       - Caps entries per session (max_per_session) so one session cannot dominate a batch
-      - Deduplicates identical normalized content_text entries
+      - Deduplicates identical normalized content_text entries and skips empty text rows
     Only returns results if there are at least min_count qualifying entries.
     """
+    effective_max_rows = max(int(max_rows), int(min_count))
     page_size = 500
-    max_scanned = 10_000
+    max_scanned = max(10_000, effective_max_rows * 50)
     scanned = 0
     last_id = 0
 
@@ -436,7 +451,7 @@ def get_genuine_unused_feedback(
     seen_texts: set[str] = set()
 
     with get_db() as conn:
-        while len(filtered) < max_rows and scanned < max_scanned:
+        while len(filtered) < effective_max_rows and scanned < max_scanned:
             rows = conn.execute(
                 """SELECT id, message_id, session_id, feedback_type,
                           corrected_verdict, original_verdict, original_confidence,
@@ -460,14 +475,15 @@ def get_genuine_unused_feedback(
                     if per_session.get(sid, 0) >= max_per_session:
                         continue
                 norm_text = " ".join(str(item.get("content_text") or "").lower().split())
-                if norm_text:
-                    if norm_text in seen_texts:
-                        continue
-                    seen_texts.add(norm_text)
+                if not norm_text:
+                    continue
+                if norm_text in seen_texts:
+                    continue
+                seen_texts.add(norm_text)
                 if sid:
                     per_session[sid] = per_session.get(sid, 0) + 1
                 filtered.append(item)
-                if len(filtered) >= max_rows:
+                if len(filtered) >= effective_max_rows:
                     break
             if len(rows) < page_size:
                 break
@@ -526,9 +542,9 @@ def get_session_stats(session_id: str) -> dict:
     Returns message count and session duration in seconds.
     """
     with get_db() as conn:
-        # Message count
+        # Message count (completed, non-cancelled messages only for anti-poisoning accuracy)
         count_row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM messages WHERE session_id = ?",
+            "SELECT COUNT(*) as cnt FROM messages WHERE session_id = ? AND COALESCE(cancelled, 0) = 0",
             (session_id,),
         ).fetchone()
         message_count = count_row["cnt"] if count_row else 0

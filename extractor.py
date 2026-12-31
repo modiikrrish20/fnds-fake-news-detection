@@ -113,7 +113,7 @@ def _groq_extra_kwargs(model: str) -> dict:
 
 
 def _is_provider_cooled_down(provider_key: str) -> bool:
-    now = time.time()
+    now = time.monotonic()
     prefix = provider_key.split(":", 1)[0]
     with _STATE_LOCK:
         # Opportunistically prune expired cooldown entries
@@ -157,6 +157,11 @@ def _record_provider_error(provider_key: str, err: Exception) -> None:
         or bool(re.search(r"(?:error code:|http|status)\s*404\b", msg))
         or any(phrase in msg for phrase in ("does not exist", "model_not_found"))
     )
+    is_server_err = (
+        status_code in (500, 502, 503, 504)
+        or bool(re.search(r"(?:error code:|http|status)\s*50[0234]\b", msg))
+        or any(phrase in msg for phrase in ("internal server error", "bad gateway", "service unavailable", "gateway timeout"))
+    )
     is_network_err = (
         isinstance(err, (TimeoutError, asyncio.TimeoutError, ConnectionError))
         or type(err).__name__ in ("APIConnectionError", "APITimeoutError", "ConnectTimeout", "ReadTimeout", "ConnectError")
@@ -174,25 +179,29 @@ def _record_provider_error(provider_key: str, err: Exception) -> None:
             )
         )
     )
+    now_mono = time.monotonic()
     with _STATE_LOCK:
         if is_auth_or_billing_err:
             prefix = provider_key.split(":", 1)[0]
-            until = time.time() + _PROVIDER_COOLDOWN_SECONDS
+            until = now_mono + _PROVIDER_COOLDOWN_SECONDS
             _PROVIDER_COOLDOWN[f"{prefix}:auth"] = until
             _PROVIDER_COOLDOWN[provider_key] = until
             logger.info(
                 f"⏭️ Provider circuit breaker active for {prefix}:* ({int(_PROVIDER_COOLDOWN_SECONDS)}s) due to auth/quota/billing error"
             )
         elif is_rate_limit_err:
-            _PROVIDER_COOLDOWN[provider_key] = time.time() + 60.0
+            _PROVIDER_COOLDOWN[provider_key] = now_mono + 60.0
             logger.info(f"⏭️ Rate-limit circuit breaker active for {provider_key} (60s)")
         elif is_model_err:
-            _PROVIDER_COOLDOWN[provider_key] = time.time() + _PROVIDER_COOLDOWN_SECONDS
+            _PROVIDER_COOLDOWN[provider_key] = now_mono + _PROVIDER_COOLDOWN_SECONDS
             logger.info(f"⏭️ Circuit breaker active for {provider_key} ({int(_PROVIDER_COOLDOWN_SECONDS)}s) due to model error")
+        elif is_server_err:
+            _PROVIDER_COOLDOWN[provider_key] = now_mono + _PROVIDER_NET_COOLDOWN_SECONDS
+            logger.info(f"⏭️ Server 5xx circuit breaker active for {provider_key} ({int(_PROVIDER_NET_COOLDOWN_SECONDS)}s)")
         elif is_network_err:
             prefix = provider_key.split(":", 1)[0]
             cooldown = 60.0 if prefix == "ollama" else _PROVIDER_NET_COOLDOWN_SECONDS
-            _PROVIDER_COOLDOWN[f"{prefix}:net"] = time.time() + cooldown
+            _PROVIDER_COOLDOWN[f"{prefix}:net"] = now_mono + cooldown
             logger.info(f"⏭️ Network/timeout circuit breaker active for {prefix}:* ({int(cooldown)}s)")
 
 
@@ -217,9 +226,26 @@ def _extract_choice_content(response) -> str | None:
 
 
 def _strip_think_tags(text: str) -> str:
-    """Remove closed or unclosed <think>...</think> reasoning blocks."""
-    cleaned = _THINK_CLOSED_RE.sub("", text or "")
-    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    """Remove closed or unclosed <think>...</think> reasoning blocks without corrupting JSON payloads."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    # If the payload is already a clean JSON object/array, don't let literal "<think>" inside claim strings truncate it
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            json.loads(raw)
+            return raw
+        except (json.JSONDecodeError, ValueError):
+            pass
+    cleaned = _THINK_CLOSED_RE.sub("", raw)
+    # Only strip an unclosed <think> tail if it doesn't occur inside a quoted JSON string
+    m_unclosed = _THINK_UNCLOSED_RE.search(cleaned)
+    if m_unclosed:
+        prefix = cleaned[:m_unclosed.start()]
+        # Count unescaped double quotes before <think>; odd count means inside a JSON string
+        quote_count = len(re.findall(r'(?<!\\)"', prefix))
+        if quote_count % 2 == 0:
+            cleaned = prefix
     return cleaned.strip()
 
 
@@ -239,22 +265,23 @@ def _parse_bool(val, default: bool) -> bool:
 
 def _resolve_safe_image_path(image_path: str) -> str | None:
     """Resolve image_path strictly inside the project uploads/ directory (blocks path traversal/symlinks)."""
-    if not image_path or not isinstance(image_path, str):
+    if not image_path or not isinstance(image_path, str) or "\x00" in image_path:
         return None
     project_root = os.path.dirname(os.path.abspath(__file__))
     uploads_dir = os.path.realpath(os.path.join(project_root, "uploads"))
     clean_rel = image_path.strip().replace("\\", os.sep).replace("/", os.sep)
     if not clean_rel:
         return None
-    if os.path.isabs(clean_rel):
-        # Allow absolute paths ONLY if they resolve strictly inside uploads/
-        candidate = os.path.realpath(clean_rel)
-    else:
-        candidate = os.path.realpath(os.path.join(project_root, clean_rel))
     try:
+        if os.path.isabs(clean_rel):
+            # Allow absolute paths ONLY if they resolve strictly inside uploads/
+            candidate = os.path.realpath(clean_rel)
+        else:
+            candidate = os.path.realpath(os.path.join(project_root, clean_rel))
         inside = os.path.commonpath([uploads_dir, candidate]) == uploads_dir and candidate != uploads_dir
-    except ValueError:
+    except (ValueError, OSError):
         inside = False
+        candidate = ""
     if not inside or not os.path.isfile(candidate):
         logger.warning(f"🚫 Rejected image_path outside uploads/ sandbox: {image_path!r}")
         return None
@@ -274,14 +301,10 @@ def _get_openai_client(base_url: str, api_key: str, timeout: float):
         client = _CLIENT_CACHE.get(key)
         if client is None:
             if len(_CLIENT_CACHE) >= 32:
-                # Evict oldest client cleanly to keep pool bounded
+                # Evict oldest reference without closing it mid-flight (concurrent worker threads may still hold it;
+                # httpx connection pool closes on GC or shutdown close_clients())
                 oldest_key = next(iter(_CLIENT_CACHE))
-                old_client = _CLIENT_CACHE.pop(oldest_key, None)
-                if old_client is not None and hasattr(old_client, "close"):
-                    try:
-                        old_client.close()
-                    except Exception:
-                        pass
+                _CLIENT_CACHE.pop(oldest_key, None)
             is_local = "127.0.0.1" in base_url or "localhost" in base_url
             connect_t = min(2.0 if is_local else LLM_CONNECT_TIMEOUT_SECONDS, float(timeout))
             http_timeout = Timeout(
@@ -329,7 +352,7 @@ async def _call_chat_completion(client, timeout_seconds: float, **kwargs):
 async def _resolve_ollama_model(ollama_client, ollama_base: str, preferred_model: str, vision_only: bool = False) -> str | None:
     """Resolve available Ollama model with 60s TTL cache (never caches errors or picks text-only models for vision)."""
     cache_key = f"{ollama_base}|{preferred_model}|{vision_only}"
-    now = time.time()
+    now = time.monotonic()
     with _STATE_LOCK:
         cached = _OLLAMA_MODEL_CACHE.get(cache_key)
         if cached and (now - cached[0]) < _OLLAMA_CACHE_TTL:
@@ -356,8 +379,9 @@ async def _resolve_ollama_model(ollama_client, ollama_base: str, preferred_model
                     for k in expired:
                         _OLLAMA_MODEL_CACHE.pop(k, None)
                 _OLLAMA_MODEL_CACHE[cache_key] = (now, target)
-    except Exception:
-        # Do not cache or fabricate a model on connection/list failures
+    except Exception as e:
+        # Trip the Ollama circuit breaker so unreachable local Ollama isn't probed on every step
+        _record_provider_error("ollama:local", e)
         return None
 
     return target
@@ -375,11 +399,18 @@ def _encode_image_for_vision(full_image_path: str) -> str:
 
     from PIL import Image, ImageOps
 
-    Image.MAX_IMAGE_PIXELS = 25_000_000
+    max_vision_pixels = 25_000_000
+    Image.MAX_IMAGE_PIXELS = max_vision_pixels
     with Image.open(full_image_path) as img:
+        w0, h0 = img.size
+        if w0 <= 0 or h0 <= 0 or (w0 * h0) > max_vision_pixels:
+            raise ValueError(f"Image pixel count ({w0}x{h0}) exceeds safe {max_vision_pixels} pixel limit.")
         img.load()
         img = ImageOps.exif_transpose(img)
-        if img.mode in ("RGBA", "LA", "PA"):
+        has_alpha = img.mode in ("RGBA", "LA", "PA") or (
+            img.mode in ("P", "RGB", "L") and "transparency" in img.info
+        )
+        if has_alpha:
             rgba = img.convert("RGBA")
             bg = Image.new("RGB", rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=rgba.split()[-1])
@@ -570,10 +601,11 @@ async def extract_claims(
     Image priority: Gemini Vision → Ollama Vision (or Ollama Vision first when LLM_PRIMARY_PROVIDER=ollama).
     Text priority: primary provider (Groq/Gemini/Zen/Ollama) with automatic cross-provider JSON-validated fallback.
     """
-    if not text and not image_path:
+    clean_text = text.strip() if isinstance(text, str) else ""
+    if not clean_text and not image_path:
         return _empty_result("")
 
-    original_text = text or ""
+    original_text = clean_text
 
     # ── Resolve image path strictly inside uploads/ sandbox ──
     resolved_image_path = _resolve_safe_image_path(image_path) if image_path else None
@@ -595,7 +627,7 @@ async def extract_claims(
 
         for vision_fn in vision_calls:
             try:
-                v_resp = await vision_fn(resolved_image_path, text)  # type: ignore[misc]
+                v_resp = await vision_fn(resolved_image_path, clean_text or None)  # type: ignore[misc]
             except Exception:
                 v_resp = None
             if v_resp:
@@ -609,11 +641,18 @@ async def extract_claims(
                 # Preserve forensic_analysis even when image has no extractable text claims
                 fa_summary = (parsed_image_result.get("forensic_analysis") or {}).get("summary", "").strip()
                 parsed_image_result["claims"] = [{
-                    "claim": fa_summary or "Visual forensic analysis of uploaded image",
+                    "claim": clean_text or fa_summary or "Visual forensic analysis of uploaded image",
                     "entities": [],
                     "category": "general",
                 }]
             return parsed_image_result
+
+        if clean_text:
+            logger.warning("⚠️ Vision models failed — preserving user text via text extraction chain")
+            text_fallback = await _run_text_extraction_chain(clean_text, original_text)
+            if text_fallback is not None:
+                return text_fallback
+            return _fallback_result(original_text)
 
         logger.warning("⚠️ Vision models returned no claims/forensics for image — using image fallback")
         return _fallback_result("Content extracted from uploaded image")
@@ -622,8 +661,8 @@ async def extract_claims(
     if image_path and not resolved_image_path:
         logger.warning(f"⚠️ Image path rejected or not found: '{image_path}' — falling back to text")
 
-    if text:
-        result = await _run_text_extraction_chain(text, original_text)
+    if clean_text:
+        result = await _run_text_extraction_chain(clean_text, original_text)
         if result is not None:
             return result
 
@@ -676,8 +715,8 @@ def _wrap_extraction_user_prompt(text: str) -> str:
 async def _call_muse_text(text: str) -> str | None:
     """Call Muse via OpenCode Zen for claim extraction."""
     zen_key = os.getenv("OPENCODE_ZEN_API_KEY", "").strip()
-    zen_base = os.getenv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1").strip()
-    muse_model = os.getenv("MUSE_MODEL", os.getenv("DEEPSEEK_MODEL", DEFAULT_MUSE_MODEL)).strip()
+    zen_base = _env_str("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1")
+    muse_model = _env_str("MUSE_MODEL", _env_str("DEEPSEEK_MODEL", DEFAULT_MUSE_MODEL))
     if not zen_key or _is_provider_cooled_down(f"zen:{muse_model}"):
         return None
     try:
@@ -708,8 +747,8 @@ async def _call_muse_text(text: str) -> str | None:
 async def _call_nemotron_text(text: str) -> str | None:
     """Call Nemotron via OpenCode Zen for claim extraction (secondary LLM fallback)."""
     zen_key = os.getenv("OPENCODE_ZEN_API_KEY", "").strip()
-    zen_base = os.getenv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1").strip()
-    nemotron_model = os.getenv("NEMOTRON_MODEL", DEFAULT_NEMOTRON_MODEL).strip()
+    zen_base = _env_str("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1")
+    nemotron_model = _env_str("NEMOTRON_MODEL", DEFAULT_NEMOTRON_MODEL)
     if not zen_key or _is_provider_cooled_down(f"zen:{nemotron_model}"):
         return None
     try:
@@ -740,8 +779,8 @@ async def _call_nemotron_text(text: str) -> str | None:
 async def _call_deepseek_text(text: str) -> str | None:
     """Call DeepSeek via OpenCode Zen for claim extraction."""
     zen_key = os.getenv("OPENCODE_ZEN_API_KEY", "").strip()
-    zen_base = os.getenv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1").strip()
-    deepseek_model = os.getenv("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL).strip()
+    zen_base = _env_str("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1")
+    deepseek_model = _env_str("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
     if not zen_key or _is_provider_cooled_down(f"zen:{deepseek_model}"):
         return None
     try:
@@ -1235,10 +1274,18 @@ async def generate_ai_overview(
         claim_txt = (cv.get("claim") or "").strip()
         verdict = (cv.get("verdict") or "UNVERIFIED").upper()
         conf = cv.get("confidence")
-        conf_str = f"{round(float(conf) * 100)}%" if isinstance(conf, (int, float)) else ""
+        conf_str = (
+            f"{round(float(conf) * 100)}%"
+            if isinstance(conf, (int, float)) and not isinstance(conf, bool) and math.isfinite(float(conf))
+            else ""
+        )
         ml_lbl = cv.get("ml_label") or ""
         ml_conf = cv.get("ml_confidence")
-        ml_str = f"ML={ml_lbl} ({round(float(ml_conf) * 100)}%)" if ml_lbl and isinstance(ml_conf, (int, float)) else ""
+        ml_str = (
+            f"ML={ml_lbl} ({round(float(ml_conf) * 100)}%)"
+            if ml_lbl and isinstance(ml_conf, (int, float)) and not isinstance(ml_conf, bool) and math.isfinite(float(ml_conf))
+            else ""
+        )
         conclusion = (cv.get("conclusion") or "").strip()
         parts = [f"Claim: {claim_txt}" if claim_txt else "", f"Fused Verdict: {verdict} {conf_str}".strip()]
         if ml_str:
@@ -1262,7 +1309,11 @@ async def generate_ai_overview(
 
     evidence_brief = "\n".join(unique_notes) if unique_notes else "No specific evidence was retrieved."
     if overall_verdict:
-        ov_conf_str = f" ({round(float(overall_confidence) * 100)}%)" if isinstance(overall_confidence, (int, float)) else ""
+        ov_conf_str = (
+            f" ({round(float(overall_confidence) * 100)}%)"
+            if isinstance(overall_confidence, (int, float)) and not isinstance(overall_confidence, bool) and math.isfinite(float(overall_confidence))
+            else ""
+        )
         evidence_brief = f"Overall Verdict: {overall_verdict.upper()}{ov_conf_str}\n" + evidence_brief
     if categories:
         clean_cats = sorted({str(c).strip().lower() for c in categories if c})
@@ -1281,10 +1332,15 @@ async def generate_ai_overview(
         if f_parts:
             evidence_brief += "\nVisual forensics: " + " | ".join(f_parts)
 
-    if source_domains:
-        evidence_brief += f"\nRetrieved source domains: {', '.join(source_domains[:5])}"
+    safe_source_domains = [
+        re.sub(r"[^a-zA-Z0-9.-]", "", d)[:80]
+        for d in source_domains
+        if re.sub(r"[^a-zA-Z0-9.-]", "", d)
+    ]
+    if safe_source_domains:
+        evidence_brief += f"\nRetrieved source domains: {', '.join(safe_source_domains[:5])}"
         grounding_rule = (
-            f"You may naturally weave in 1-2 of the cited outlets ({', '.join(source_domains[:3])}) if it flows well, "
+            "You may naturally weave in 1-2 of the cited outlets listed in the findings above if it flows well, "
             "without adding a stiff closing disclaimer."
         )
     else:
@@ -1362,6 +1418,11 @@ async def generate_ai_overview(
             return joined
 
         if total_sources == 0:
+            if "MIXED" in verdicts or ("REAL" in verdicts and "FAKE" in verdicts):
+                return (
+                    f"No external web sources were retrieved for **{clean_topic}**, and the individual claims returned **mixed** signals "
+                    f"based on **linguistic and visual analysis alone**. Check the breakdown above and verify against trusted reporting before sharing."
+                )
             if "FAKE" in verdicts:
                 return (
                     f"No external web sources were retrieved for **{clean_topic}**, so this assessment relies on "
@@ -1400,25 +1461,39 @@ async def generate_ai_overview(
         )
 
     # ── AI Overview: Strip accidental planning preamble lines without harming natural prose ──
+    _prefix_label_re = re.compile(
+        r"^(?:verdict|status|evidence summary|here is a summary|here is the summary|"
+        r"here is the synthesis|here's a summary|here's the synthesis|synthesis for[^:]{0,40})\s*:\s*",
+        re.IGNORECASE,
+    )
+
     def _strip_thinking(text: str) -> str | None:
-        """Remove any lines that are model self-talk / planning preamble."""
+        """Remove model self-talk / planning preamble; strip label prefixes without deleting valid prose."""
         thinking_starts = (
             "i need to", "i must", "i will", "i should", "the user wants",
             "the user asked", "let me ", "alright, ", "sure, here",
-            "here is a summary", "here is the summary", "here is the synthesis",
-            "here's a summary", "here's the synthesis", "evidence summary", "synthesis for",
             "drafting paragraph", "claim 1:", "claim 2:", "claim 3:",
-            "status:", "verdict:",
         )
         lines = text.strip().splitlines()
         clean_lines = []
         for line in lines:
-            stripped = line.strip().lower()
-            if not stripped:
+            stripped_raw = line.strip()
+            if not stripped_raw:
                 continue
-            if any(stripped.startswith(t) for t in thinking_starts):
+            stripped_low = stripped_raw.lower()
+            if any(stripped_low.startswith(t) for t in thinking_starts):
                 continue
-            clean_lines.append(line)
+            # Strip leading label prefixes (e.g. "Verdict: ...") while keeping the actual prose
+            unprefixed = _prefix_label_re.sub("", stripped_raw).strip()
+            if not unprefixed:
+                continue
+            # Drop standalone heading-only lines like "Here is the synthesis" without prose
+            if unprefixed.lower() in (
+                "here is a summary", "here is the summary", "here is the synthesis",
+                "here's a summary", "here's the synthesis", "evidence summary",
+            ):
+                continue
+            clean_lines.append(unprefixed)
         result = "\n".join(clean_lines).strip()
         return result if result else None
 
@@ -1426,7 +1501,14 @@ async def generate_ai_overview(
         cleaned = _strip_think_tags(raw)
         if not cleaned or _is_chinese_or_invalid(cleaned):
             return None
-        return _strip_thinking(cleaned)
+        prose = _strip_thinking(cleaned)
+        if not prose:
+            return None
+        # Strip markdown links [label](url) -> label and stray HTML tags before persistence
+        prose = re.sub(r"\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)", r"\1", prose, flags=re.IGNORECASE)
+        prose = re.sub(r"<[^>]+>", "", prose)
+        prose = re.sub(r"[ \t]{2,}", " ", prose).strip()
+        return prose if prose else None
 
     primary = _env_str("LLM_PRIMARY_PROVIDER", "groq").lower()
     groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
@@ -1495,7 +1577,7 @@ async def generate_ai_overview(
         if not gemini_key or _is_provider_cooled_down(f"gemini:{gemini_model}"):
             return None
         try:
-            gemini_base = os.getenv("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).strip()
+            gemini_base = _env_str("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL)
             gemini_client = _get_openai_client(gemini_base, gemini_key, LLM_TIMEOUT_SECONDS)
             logger.info(f"🚀 Calling Gemini ({gemini_model}) for AI Overview...")
             response = await _call_chat_completion(
@@ -1531,8 +1613,8 @@ async def generate_ai_overview(
 
     # ── OpenCode Zen PRIMARY (summarization/prose) ──
     zen_key = os.getenv("OPENCODE_ZEN_API_KEY", "").strip()
-    zen_base = os.getenv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1").strip()
-    muse_model = os.getenv("MUSE_MODEL", os.getenv("DEEPSEEK_MODEL", DEFAULT_MUSE_MODEL)).strip()
+    zen_base = _env_str("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1")
+    muse_model = _env_str("MUSE_MODEL", _env_str("DEEPSEEK_MODEL", DEFAULT_MUSE_MODEL))
     if zen_key and not _is_provider_cooled_down(f"zen:{muse_model}"):
         try:
             zen_client = _get_openai_client(zen_base, zen_key, LLM_TIMEOUT_SECONDS)
@@ -1559,7 +1641,7 @@ async def generate_ai_overview(
             logger.warning(f"⚠️ OpenCode Zen ({muse_model}) AI Overview failed: {sanitizer.redact_secrets(str(e))}. Trying fallbacks...")
 
     # ── Nemotron FALLBACK (only if distinct from Muse) ──
-    nemotron_model = os.getenv("NEMOTRON_MODEL", DEFAULT_NEMOTRON_MODEL).strip()
+    nemotron_model = _env_str("NEMOTRON_MODEL", DEFAULT_NEMOTRON_MODEL)
     if zen_key and nemotron_model != muse_model and not _is_provider_cooled_down(f"zen:{nemotron_model}"):
         try:
             zen_client = _get_openai_client(zen_base, zen_key, LLM_TIMEOUT_SECONDS)
@@ -1667,8 +1749,8 @@ def _parse_extraction_response(response_text: str, original_text: str, is_image:
     # Strategy 0: Strip closed or unclosed <think>...</think> blocks
     cleaned = _strip_think_tags(response_text)
 
-    # Strategy 1: Strip markdown code fences
-    md_stripped = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.MULTILINE)
+    # Strategy 1: Strip markdown code fences (case-insensitive)
+    md_stripped = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.MULTILINE | re.IGNORECASE)
     md_stripped = re.sub(r'\s*```\s*$', '', md_stripped, flags=re.MULTILINE).strip()
 
     def _raw_has_signal(data: dict) -> bool:
@@ -1678,11 +1760,12 @@ def _parse_extraction_response(response_text: str, original_text: str, is_image:
         )
         return has_claims or isinstance(data.get("forensic_analysis"), dict)
 
-    # Strategy 2: Direct parse (model obeyed JSON-only instruction perfectly)
+    # Strategy 2: Direct parse (only accept dicts carrying real claims/forensics signal;
+    # prevents error payloads like {"error":"bad request"} from aborting fallback providers)
     for attempt in (cleaned, md_stripped):
         try:
             data = json.loads(attempt)
-            if isinstance(data, dict):
+            if isinstance(data, dict) and _raw_has_signal(data):
                 return _validate_and_normalize(data, original_text, is_image=is_image)
         except (json.JSONDecodeError, ValueError):
             pass

@@ -565,10 +565,10 @@ class TestWebSocket(unittest.TestCase):
             "stance": "CONTRADICTS",
             "evidence_level": "MODERATE",
             "conclusion": "Verified false in concurrent test.",
-            "sources": [],
-            "source_count": 0,
+            "sources": [{"url": "https://www.reuters.com/fact-check/1", "title": "Reuters"}],
+            "source_count": 1,
             "supports_count": 0,
-            "contradicts_count": 0,
+            "contradicts_count": 1,
         }
 
         async def slightly_slow_extract(*args, **kwargs):
@@ -579,7 +579,7 @@ class TestWebSocket(unittest.TestCase):
             with patch("extractor.extract_claims", new_callable=AsyncMock, side_effect=slightly_slow_extract), \
                  patch("retriever.verify_claim", new_callable=AsyncMock, return_value=mock_ver), \
                  patch("extractor.generate_ai_overview", new_callable=AsyncMock, return_value="This claim is **false**."), \
-                 patch("ml_engine.analyze", return_value={"label": "Fake", "confidence": 0.85, "probabilities": {"Real": 0.15, "Fake": 0.85}, "model_loaded": True}):
+                 patch("ml_engine.analyze", return_value={"ml_label": "Fake", "ml_confidence": 0.85, "ml_confidence_raw": 0.85, "highlights": [], "features": {}}):
                 # Open two independent sessions simultaneously via WebSocket
                 with client.websocket_connect(f"/ws/{self.session_id}") as ws1, \
                      client.websocket_connect(f"/ws/{session2_id}") as ws2:

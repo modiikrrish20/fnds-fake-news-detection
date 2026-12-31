@@ -28,16 +28,16 @@ fi
 source venv/bin/activate
 
 DEPS_STAMP="venv/.deps_installed"
-if [ ! -f "$DEPS_STAMP" ] || [ "${1:-}" = "--update" ]; then
+if [ ! -f "$DEPS_STAMP" ] || [ "requirements.txt" -nt "$DEPS_STAMP" ] || [ "${1:-}" = "--update" ]; then
     echo "[2/3] Installing / updating dependencies..."
     python3 -m pip install --upgrade pip --quiet
     pip install -r requirements.txt
-    touch "$DEPS_STAMP"
 
     echo "[3/3] Installing Playwright Chromium browser..."
     if ! playwright install chromium; then
         echo "[WARN] Playwright Chromium installation failed; URL JS fallback may be limited."
     fi
+    touch "$DEPS_STAMP"
 else
     echo "[2/3] Using existing venv (pass --update to reinstall dependencies)."
 fi
@@ -54,4 +54,4 @@ echo "  Press Ctrl+C to stop the server."
 echo "======================================================================"
 echo ""
 
-python3 main.py
+exec python3 main.py

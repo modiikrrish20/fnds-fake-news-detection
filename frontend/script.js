@@ -3,10 +3,10 @@
 
 // ── State Variables ──────────────────────────────────────────────────────────
 let currentSessionId = null;
-let ws = null; // Active session's WebSocket alias
 const sessionSockets = new Map(); // sessionId -> WebSocket (keeps background running chats connected)
 const activeRuns = new Map(); // sessionId -> { step, total, step_title, message, stopping }
 const sessionMessagesCache = new Map(); // sessionId -> messages[] (instant zero-lag chat switching)
+const sessionTitleMap = new Map(); // sessionId -> title (preserves title even when filtered by search)
 const MAX_CACHED_SESSIONS = 25;
 let isProcessing = false; // Mirrors activeRuns.has(currentSessionId)
 let isUploadingImage = false;
@@ -14,12 +14,39 @@ let uploadAbortController = null;
 let heartbeatInterval = null;
 let uploadedImagePath = null;
 let latestSwitchSeq = 0;
+let latestSessionsSeq = 0;
 let uploadSeq = 0;
 let searchDebounceTimer = null;
 let searchAbortController = null;
 const sessionMutationEpoch = new Map(); // sessionId -> int (prevents stale GET /messages races)
 const pendingSubmissions = new Map(); // sessionId -> { text, imagePath, url, clearDraft, userRow }
 const pendingFeedbackVotes = new Set(); // messageId currently in-flight
+const pendingExports = new Set(); // messageId currently exporting
+const wsReconnectTimers = new Map(); // sessionId -> timeout id
+const wsReconnectAttempts = new Map(); // sessionId -> retry count
+const wsLastPong = new Map(); // sessionId -> timestamp ms
+let isCreatingSession = false;
+let activeModalEl = null;
+let lastFocusedBeforeModal = null;
+const MAX_VISIBLE_TOASTS = 4;
+const MAX_WS_TEXT_CHARS = 10000;
+const MAX_WS_PAYLOAD_SAFE_BYTES = 56000;
+const MAX_WS_RECONNECT_ATTEMPTS = 5;
+
+function safeStorageGet(key, fallback = null) {
+    try {
+        const val = localStorage.getItem(key);
+        return val === null ? fallback : val;
+    } catch {
+        return fallback;
+    }
+}
+
+function safeStorageSet(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch { /* storage blocked or quota exceeded */ }
+}
 
 function bumpSessionEpoch(sessionId) {
     if (!sessionId) return 0;
@@ -80,6 +107,7 @@ function updateSidebarRunningIndicators() {
 }
 
 // ── DOM References ───────────────────────────────────────────────────────────
+const appContainer = document.querySelector(".app-container");
 const sessionsList = document.getElementById("sessions-list");
 const pinnedSection = document.getElementById("pinned-section");
 const pinnedSessionsList = document.getElementById("pinned-sessions-list");
@@ -152,10 +180,24 @@ document.addEventListener("DOMContentLoaded", () => {
     // 4. Register event listeners
     const sidebarCloseBtn = document.getElementById("sidebar-close-btn");
     const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+    const syncSidebarInert = () => {
+        if (!sidebar) return;
+        if (window.innerWidth <= 900) {
+            const openNow = sidebar.classList.contains("open");
+            sidebar.inert = !openNow;
+            sidebarToggle.setAttribute("aria-expanded", String(openNow));
+        } else {
+            const collapsedNow = sidebar.classList.contains("collapsed");
+            sidebar.inert = collapsedNow;
+            sidebarToggle.setAttribute("aria-expanded", String(!collapsedNow));
+        }
+    };
     const closeMobileSidebar = () => {
         sidebar.classList.remove("open");
         if (sidebarBackdrop) sidebarBackdrop.classList.remove("active");
+        syncSidebarInert();
     };
+    syncSidebarInert();
 
     newChatButton.addEventListener("click", startNewSession);
     searchInput.addEventListener("input", handleSearch);
@@ -164,18 +206,38 @@ document.addEventListener("DOMContentLoaded", () => {
     sidebarToggle.addEventListener("click", () => {
         if (window.innerWidth > 900) {
             closeMobileSidebar();
-            const isNowCollapsed = sidebar.classList.toggle("collapsed");
-            sidebar.inert = isNowCollapsed;
+            sidebar.classList.toggle("collapsed");
+            syncSidebarInert();
         } else {
             sidebar.classList.remove("collapsed");
-            sidebar.inert = false;
             const isNowOpen = sidebar.classList.toggle("open");
             if (sidebarBackdrop) sidebarBackdrop.classList.toggle("active", isNowOpen);
+            syncSidebarInert();
+        }
+    });
+    window.addEventListener("resize", () => {
+        if (window.innerWidth > 900) {
+            closeMobileSidebar();
+        } else {
+            syncSidebarInert();
         }
     });
     if (sidebarCloseBtn) sidebarCloseBtn.addEventListener("click", closeMobileSidebar);
     if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", closeMobileSidebar);
     themeToggle.addEventListener("click", toggleTheme);
+
+    // Keyboard activation for file-upload label button
+    const fileUploadLabel = document.querySelector(".btn-file-upload");
+    if (fileUploadLabel) {
+        fileUploadLabel.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                if (!isProcessing && imageUpload && !imageUpload.disabled) {
+                    imageUpload.click();
+                }
+            }
+        });
+    }
 
     // Close modals on backdrop click
     if (feedbackModal) {
@@ -202,16 +264,42 @@ document.addEventListener("DOMContentLoaded", () => {
     // Feedback form submission
     feedbackForm.addEventListener("submit", handleFeedbackSubmit);
 
-    // Global keyboard shortcuts (Cmd/Ctrl+K, Escape)
+    // Global keyboard shortcuts (Cmd/Ctrl+K, Escape, Modal Tab Focus Trap)
     document.addEventListener("keydown", (e) => {
+        if (e.key === "Tab" && activeModalEl && activeModalEl.style.display === "flex") {
+            const focusables = getFocusableElements(activeModalEl);
+            if (focusables.length > 0) {
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey) {
+                    if (document.activeElement === first || !activeModalEl.contains(document.activeElement)) {
+                        e.preventDefault();
+                        last.focus();
+                    }
+                } else if (document.activeElement === last || !activeModalEl.contains(document.activeElement)) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            }
+            return;
+        }
         if (e.key === "Escape") {
+            if (activeModalEl === feedbackModal) {
+                closeFeedbackModal();
+                return;
+            }
+            if (activeModalEl === deleteModal) {
+                closeDeleteModal();
+                return;
+            }
             closeFeedbackModal();
             closeDeleteModal();
             closeMobileSidebar();
+            if (dropzoneOverlay) dropzoneOverlay.classList.remove("active");
         }
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-            const modalOpen = (feedbackModal && feedbackModal.style.display === "flex")
-                || (deleteModal && deleteModal.style.display === "flex");
+            if (e.repeat) return;
+            const modalOpen = Boolean(activeModalEl && activeModalEl.style.display === "flex");
             if (modalOpen) return;
             e.preventDefault();
             startNewSession();
@@ -257,18 +345,67 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 
+// ── Modal Focus Trap & Restoration Helpers ───────────────────────────────────
+function getFocusableElements(container) {
+    if (!container) return [];
+    const selector = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(selector)).filter((el) => {
+        const style = window.getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden";
+    });
+}
+
+function openModal(modalEl, initialFocusEl = null) {
+    if (!modalEl) return;
+    if (!activeModalEl) {
+        lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    activeModalEl = modalEl;
+    modalEl.style.display = "flex";
+    if (appContainer) appContainer.inert = true;
+    const focusables = getFocusableElements(modalEl);
+    const target = initialFocusEl || focusables[0];
+    if (target && typeof target.focus === "function") {
+        requestAnimationFrame(() => target.focus());
+    }
+}
+
+function closeModal(modalEl) {
+    if (!modalEl) return;
+    const wasVisible = modalEl.style.display !== "none";
+    modalEl.style.display = "none";
+    if (activeModalEl === modalEl) {
+        activeModalEl = null;
+        if (appContainer) appContainer.inert = false;
+        if (wasVisible && lastFocusedBeforeModal && lastFocusedBeforeModal.isConnected) {
+            try { lastFocusedBeforeModal.focus(); } catch { /* ignore */ }
+        }
+        lastFocusedBeforeModal = null;
+    }
+}
+
+
 // ── Theme Management ─────────────────────────────────────────────────────────
 function initTheme() {
-    const savedTheme = localStorage.getItem("theme") || "light";
-    document.documentElement.setAttribute("data-theme", savedTheme);
-    updateThemeUI(savedTheme);
+    const saved = safeStorageGet("theme", null);
+    let resolved;
+    if (saved === "dark" || saved === "light") {
+        resolved = saved;
+    } else {
+        const currentAttr = document.documentElement.getAttribute("data-theme");
+        resolved = currentAttr === "dark" || currentAttr === "light"
+            ? currentAttr
+            : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    }
+    document.documentElement.setAttribute("data-theme", resolved);
+    updateThemeUI(resolved);
 }
 
 function toggleTheme() {
     const currentTheme = document.documentElement.getAttribute("data-theme");
     const newTheme = currentTheme === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", newTheme);
-    localStorage.setItem("theme", newTheme);
+    safeStorageSet("theme", newTheme);
     updateThemeUI(newTheme);
 }
 
@@ -276,6 +413,9 @@ function updateThemeUI(theme) {
     const themeText = themeToggle.querySelector(".theme-text");
     if (themeText) {
         themeText.textContent = theme === "dark" ? "Dark Mode" : "Light Mode";
+    }
+    if (themeToggle) {
+        themeToggle.setAttribute("aria-pressed", String(theme === "dark"));
     }
 }
 
@@ -289,15 +429,24 @@ function autoGrowTextarea() {
 
 // ── Session Management ───────────────────────────────────────────────────────
 async function loadSessions() {
+    const mySeq = ++latestSessionsSeq;
     try {
         const resp = await fetch("/api/sessions");
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
         const list = data.sessions || [];
+        list.forEach(s => {
+            if (s && s.id && s.title) sessionTitleMap.set(s.id, s.title);
+        });
+        // Discard stale response if a newer loadSessions() or active search started after us
+        if (mySeq !== latestSessionsSeq) return list;
+        if (searchInput && searchInput.value.trim()) return list;
         renderSessionsList(list);
         return list;
     } catch (e) {
-        showToast("Error loading investigations history", "error");
+        if (mySeq === latestSessionsSeq) {
+            showToast("Error loading investigations history", "error");
+        }
         return null;
     }
 }
@@ -316,6 +465,9 @@ function renderSessionsList(sessions) {
     }
 
     sessions.forEach(session => {
+        if (session && session.id && session.title) {
+            sessionTitleMap.set(session.id, session.title);
+        }
         const isPinned = pinnedIds.includes(session.id);
         const li = createSessionDOM(session, isPinned);
 
@@ -355,29 +507,37 @@ function createSessionDOM(session, isPinned) {
     li.dataset.id = session.id;
     li.dataset.title = session.title;
     li.innerHTML = `
-        <div class="session-info" style="display:flex; align-items:center; gap:8px; flex:1; overflow:hidden;">
-            <i class="${isPinned ? 'fa-solid fa-thumbtack session-icon pinned-icon' : 'fa-regular fa-message session-icon'}" style="font-size:0.82rem; color:${isPinned ? 'var(--v-mixed)' : 'var(--text-tertiary)'};"></i>
+        <div class="session-info" role="button" tabindex="0" style="display:flex; align-items:center; gap:8px; flex:1; overflow:hidden;">
+            <i class="${isPinned ? 'fa-solid fa-thumbtack session-icon pinned-icon' : 'fa-regular fa-message session-icon'}" aria-hidden="true" style="font-size:0.82rem; color:${isPinned ? 'var(--v-mixed)' : 'var(--text-tertiary)'};"></i>
             <span class="session-title-text">${escapeHTML(session.title)}</span>
         </div>
-        ${running ? `<span class="session-running-badge" title="Verification running in background"><i class="fa-solid fa-spinner fa-spin"></i></span>` : ""}
+        ${running ? `<span class="session-running-badge" title="Verification running in background"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i></span>` : ""}
         <div class="session-actions">
-            <button class="btn-session-action btn-pin-session" title="${isPinned ? 'Unpin chat' : 'Pin chat'}">
-                <i class="fa-solid fa-thumbtack${isPinned ? '' : ' fa-rotate-90'}"></i>
+            <button type="button" class="btn-session-action btn-pin-session" title="${isPinned ? 'Unpin chat' : 'Pin chat'}" aria-label="${isPinned ? 'Unpin chat' : 'Pin chat'}">
+                <i class="fa-solid fa-thumbtack${isPinned ? '' : ' fa-rotate-90'}" aria-hidden="true"></i>
             </button>
-            <button class="btn-session-action btn-delete-session delete" title="Delete chat">
-                <i class="fa-regular fa-trash-can"></i>
+            <button type="button" class="btn-session-action btn-delete-session delete" title="Delete chat" aria-label="Delete chat">
+                <i class="fa-regular fa-trash-can" aria-hidden="true"></i>
             </button>
         </div>
     `;
 
-    // Click to switch session immediately (also closes mobile drawer if already active)
-    li.querySelector(".session-info").addEventListener("click", () => {
+    // Click or keyboard activate to switch session immediately (also closes mobile drawer if already active)
+    const activateSession = () => {
         if (session.id !== currentSessionId) {
             switchSession(session.id);
         } else {
             sidebar.classList.remove("open");
             const bd = document.getElementById("sidebar-backdrop");
             if (bd) bd.classList.remove("active");
+        }
+    };
+    const infoEl = li.querySelector(".session-info");
+    infoEl.addEventListener("click", activateSession);
+    infoEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            activateSession();
         }
     });
 
@@ -399,7 +559,8 @@ function createSessionDOM(session, isPinned) {
 // ── Pin Management ───────────────────────────────────────────────────────────
 function getPinnedSessions() {
     try {
-        return JSON.parse(localStorage.getItem("pinnedSessions") || "[]");
+        const parsed = JSON.parse(safeStorageGet("pinnedSessions", "[]") || "[]");
+        return Array.isArray(parsed) ? parsed : [];
     } catch {
         return [];
     }
@@ -414,7 +575,7 @@ function togglePinSession(sessionId) {
         pinned.push(sessionId);
         showToast("Session pinned", "success");
     }
-    localStorage.setItem("pinnedSessions", JSON.stringify(pinned));
+    safeStorageSet("pinnedSessions", JSON.stringify(pinned));
     const activeQuery = searchInput ? searchInput.value.trim() : "";
     if (activeQuery) {
         runSessionSearch(activeQuery);
@@ -425,21 +586,42 @@ function togglePinSession(sessionId) {
 
 
 async function startNewSession() {
+    if (isCreatingSession) return;
+    isCreatingSession = true;
     try {
+        if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+        }
+        if (searchAbortController) {
+            searchAbortController.abort();
+            searchAbortController = null;
+        }
+        if (searchInput && searchInput.value) searchInput.value = "";
         const resp = await fetch("/api/sessions", { method: "POST" });
-        if (!resp.ok) throw new Error("Failed to create session");
+        if (!resp.ok) {
+            let errDetail = `Failed to create session (HTTP ${resp.status})`;
+            try {
+                const errJson = await resp.json();
+                errDetail = formatApiErrorDetail(errJson.detail, errDetail);
+            } catch { /* non-JSON */ }
+            throw new Error(errDetail);
+        }
         const session = await resp.json();
+        if (session && session.id) {
+            sessionTitleMap.set(session.id, session.title || "New Chat");
+        }
         cacheSessionMessages(session.id, []);
         await loadSessions();
         await switchSession(session.id);
         chatInput.focus();
     } catch (e) {
+        showToast(e.message || "Failed to create new investigation", "error");
         // Fallback: close idle previous socket, clear active highlight, render clean landing state
         if (currentSessionId && !isSessionRunning(currentSessionId)) {
             closeSessionSocket(currentSessionId);
         }
         currentSessionId = null;
-        ws = null;
         [...sessionsList.children, ...pinnedSessionsList.children].forEach(li => li.classList.remove("active"));
         currentChatTitle.textContent = "New Chat";
         messagesWindow.innerHTML = "";
@@ -447,6 +629,8 @@ async function startNewSession() {
         clearImageAttachment();
         setProcessing(false);
         chatInput.focus();
+    } finally {
+        isCreatingSession = false;
     }
 }
 
@@ -461,7 +645,7 @@ async function switchSession(sessionId) {
         closeSessionSocket(prevSessionId);
     }
 
-    // Highlight active session in sidebar and update chat header title
+    // Highlight active session in sidebar and update chat header title (with title-map fallback)
     const allItems = [...sessionsList.children, ...pinnedSessionsList.children];
     let matchedTitle = null;
     allItems.forEach(li => {
@@ -472,10 +656,14 @@ async function switchSession(sessionId) {
             li.classList.remove("active");
         }
     });
-    currentChatTitle.textContent = matchedTitle || "New Chat";
+    currentChatTitle.textContent = matchedTitle || sessionTitleMap.get(sessionId) || "New Chat";
 
     // Close sidebar on mobile
     sidebar.classList.remove("open");
+    if (window.innerWidth <= 900) {
+        sidebar.inert = true;
+        sidebarToggle.setAttribute("aria-expanded", "false");
+    }
     const bd = document.getElementById("sidebar-backdrop");
     if (bd) bd.classList.remove("active");
     clearImageAttachment();
@@ -516,8 +704,42 @@ async function switchSession(sessionId) {
         const data = await resp.json();
         const msgs = data.messages || [];
 
-        // Discard stale response if session mutated (new submit/result/cancel) while GET was in flight
-        if ((sessionMutationEpoch.get(sessionId) || 0) !== startEpoch) return;
+        // Reconcile stale background run state against authoritative backend is_active flag (prevents deadlock)
+        if (data.is_active === false && activeRuns.has(sessionId) && !pendingSubmissions.has(sessionId)) {
+            activeRuns.delete(sessionId);
+            updateSidebarRunningIndicators();
+            if (currentSessionId === sessionId) {
+                setProcessing(false);
+            }
+        }
+
+        // If user submitted a new message while GET /messages was in flight, prepend historical
+        // messages above the newly rendered local bubble instead of discarding history!
+        if ((sessionMutationEpoch.get(sessionId) || 0) !== startEpoch) {
+            const pending = pendingSubmissions.get(sessionId);
+            if (
+                pending &&
+                mySeq === latestSwitchSeq &&
+                currentSessionId === sessionId &&
+                msgs.length > 0 &&
+                pending.userRow &&
+                pending.userRow.isConnected &&
+                messagesWindow.querySelectorAll(".message-row").length <= 1
+            ) {
+                const frag = document.createDocumentFragment();
+                msgs.forEach(msg => {
+                    if (msg.role === "user") {
+                        const uText = msg.content_text || msg.text || (msg.claims && msg.claims[0] ? msg.claims[0].claim : "") || (msg.claims_json && msg.claims_json[0] ? msg.claims_json[0].claim : "") || "";
+                        appendUserBubble(uText, msg.image_path, msg.url, frag);
+                    } else if (msg.role === "assistant") {
+                        appendAssistantBubble(msg, frag);
+                    }
+                });
+                messagesWindow.insertBefore(frag, pending.userRow);
+                scrollToBottom();
+            }
+            return;
+        }
         cacheSessionMessages(sessionId, msgs);
 
         // Drop stale response if user already switched to another session
@@ -556,6 +778,8 @@ function runSessionSearch(query) {
         loadSessions();
         return;
     }
+    // Invalidate any in-flight loadSessions() so it cannot overwrite search results
+    latestSessionsSeq++;
     const controller = new AbortController();
     searchAbortController = controller;
     fetch(`/api/sessions/search?q=${encodeURIComponent(query)}`, { signal: controller.signal })
@@ -582,35 +806,36 @@ function handleSearch(e) {
 
 
 // ── Chat Rendering ───────────────────────────────────────────────────────────
-function renderLandingState() {
-    messagesWindow.innerHTML = `
-        <div class="chat-landing" id="chat-landing">
-            <div class="landing-icon">
-                <i class="fa-solid fa-shield-halved"></i>
-            </div>
-            <h1>Hybrid Fact-Checking & Deep News Analysis</h1>
-            <p>Cross-examine viral news, scientific claims, and suspicious images instantly with dual-engine consensus grounding.</p>
-            
-            <div class="suggestions-grid">
-                <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="NASA confirmed a new asteroid heading towards Earth tomorrow">
-                    <h3><i class="fa-solid fa-meteor" style="color: #f43f5e;"></i> Sensational Claim</h3>
-                    <p>"NASA confirmed a new asteroid heading towards Earth tomorrow"</p>
-                </button>
-                <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="https://www.reuters.com/science/">
-                    <h3><i class="fa-solid fa-link" style="color: #6366f1;"></i> News Portal Link</h3>
-                    <p>Verify claims and factual consistency from a web article</p>
-                </button>
-                <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="COVID-19 vaccines have microchips inside them">
-                    <h3><i class="fa-solid fa-dna" style="color: #10b981;"></i> Medical / Science Claim</h3>
-                    <p>"COVID-19 vaccines have microchips inside them"</p>
-                </button>
-                <button type="button" class="suggestion-card" data-action="trigger-upload">
-                    <h3><i class="fa-solid fa-image" style="color: #38bdf8;"></i> Screenshot / Visual OCR</h3>
-                    <p>Upload a viral screenshot or photo for Qwen-VL forensics</p>
-                </button>
-            </div>
+const LANDING_STATE_HTML = `
+    <div class="chat-landing" id="chat-landing">
+        <div class="landing-icon">
+            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
         </div>
-    `;
+        <h1>Hybrid Fact-Checking & Deep News Analysis</h1>
+        <p>Cross-examine viral news, scientific claims, and suspicious images instantly with dual-engine consensus grounding.</p>
+        <div class="suggestions-grid">
+            <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="NASA confirmed a new asteroid heading towards Earth tomorrow">
+                <span class="suggestion-title"><i class="fa-solid fa-meteor" style="color: #f43f5e;" aria-hidden="true"></i> Sensational Claim</span>
+                <span class="suggestion-desc">"NASA confirmed a new asteroid heading towards Earth tomorrow"</span>
+            </button>
+            <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="https://www.reuters.com/science/">
+                <span class="suggestion-title"><i class="fa-solid fa-link" style="color: #6366f1;" aria-hidden="true"></i> News Portal Link</span>
+                <span class="suggestion-desc">Verify claims and factual consistency from a web article</span>
+            </button>
+            <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="COVID-19 vaccines have microchips inside them">
+                <span class="suggestion-title"><i class="fa-solid fa-dna" style="color: #10b981;" aria-hidden="true"></i> Medical / Science Claim</span>
+                <span class="suggestion-desc">"COVID-19 vaccines have microchips inside them"</span>
+            </button>
+            <button type="button" class="suggestion-card" data-action="trigger-upload">
+                <span class="suggestion-title"><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Visual OCR</span>
+                <span class="suggestion-desc">Upload a viral screenshot or photo for Vision Forensics</span>
+            </button>
+        </div>
+    </div>
+`;
+
+function renderLandingState() {
+    messagesWindow.innerHTML = LANDING_STATE_HTML;
 }
 
 function useSuggestion(text) {
@@ -794,6 +1019,10 @@ function setupUserBubbleEvents(row, promptText, imagePath, url) {
             cancelBtn.addEventListener("click", closeEditMode);
 
             const submitEdit = () => {
+                if (isProcessing) {
+                    showToast("Wait for the active verification to finish before sending your edited claim", "warning");
+                    return;
+                }
                 const newText = textarea.value.trim();
                 if (!newText && !imagePath) {
                     showToast("Please enter text or attach an image", "warning");
@@ -925,9 +1154,9 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
     let rawConclusion = msg.conclusion || "";
     let bodyText = escapeHTML(rawConclusion);
 
-    // Convert **bold**, \*\*bold\*\*, ***bold-italic*** to glowing highlight-sweep tags
-    bodyText = bodyText.replace(/(?:\\?\*){2,3}([\s\S]*?)(?:\\?\*){2,3}/g, (match, p1) => {
-        const cleaned = p1.replace(/^\\+|\*+/g, '').trim();
+    // Convert **bold**, \*\*bold\*\*, ***bold-italic*** safely on single lines without eating interior '*'
+    bodyText = bodyText.replace(/(?:\\?\*){2,3}([^\n]+?)(?:\\?\*){2,3}/g, (match, p1) => {
+        const cleaned = p1.replace(/^(?:\\|\*)+|(?:\\|\*)+$/g, '').trim();
         return cleaned ? `<strong class="highlight-sweep">${cleaned}</strong>` : match;
     });
 
@@ -960,6 +1189,7 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
         try { claims = JSON.parse(claims); } catch { claims = []; }
     }
     if (!Array.isArray(claims)) claims = [];
+    claims = claims.filter(c => c && typeof c === "object");
     if (claims.length > 0) {
         let rows = "";
         claims.forEach((c, idx) => {
@@ -984,7 +1214,7 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                 : "—";
             const fusionCase = c.fusion_case ? escapeHTML(`Case ${c.fusion_case}`) : "";
 
-            // Style features
+            // Style features & guardrail badges
             const features = c.features || {};
             let styleBadges = "";
             if (features.caps_flag || features.caps_ratio_flag) styleBadges += `<span class="style-badge caps">🔠 High Caps</span>`;
@@ -992,6 +1222,12 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
             if (features.clickbait_matches && features.clickbait_matches.length > 0) {
                 styleBadges += `<span class="style-badge clickbait">🎣 Clickbait Detected</span>`;
             }
+            if (c.style_discounted) {
+                styleBadges += `<span class="style-badge discounted" title="Uncorroborated sensational wording discounted by guardrail">🛡️ Style-Discounted</span>`;
+            }
+            const aiKnowledgeBadge = c.evidence_origin === "ai_knowledge"
+                ? `<span class="cred-badge ai-knowledge" title="No live web sources retrieved; assessed via AI parametric knowledge"><i class="fa-solid fa-brain" aria-hidden="true"></i> AI Knowledge Only</span>`
+                : "";
 
             rows += `
                 <tr>
@@ -999,7 +1235,7 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                     <td style="font-weight:500;">${escapeHTML(c.claim)}</td>
                     <td>
                         <span class="verdict-chip ${chipClass}">
-                            <i class="fa-solid fa-${iconClass}"></i> ${escapeHTML(safeCv)}
+                            <i class="fa-solid fa-${iconClass}" aria-hidden="true"></i> ${escapeHTML(safeCv)}
                         </span>
                     </td>
                     <td style="font-family:'Outfit',sans-serif; font-weight:700;">${rowConf}</td>
@@ -1007,15 +1243,16 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                 <tr class="claim-detail-row">
                     <td colspan="4">
                         <div class="claim-detail">
-                            ${flag ? `<span class="fusion-flag"><i class="fa-solid fa-code-fork"></i> ${escapeHTML(flag)}</span>` : ""}
+                            ${flag ? `<span class="fusion-flag"><i class="fa-solid fa-code-fork" aria-hidden="true"></i> ${escapeHTML(flag)}</span>` : ""}
                             <div class="engine-breakdown">
                                 <span class="engine-tag search" title="DuckDuckGo Grounding Consensus">
-                                    <i class="fa-solid fa-magnifying-glass"></i> Search: ${searchStance} · ${searchEvidence} · ${searchConf}
+                                    <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Search: ${searchStance} · ${searchEvidence} · ${searchConf}
                                 </span>
-                                <span class="engine-tag ml" title="Calibrated RoBERTa Model">
-                                    <i class="fa-solid fa-robot"></i> RoBERTa: ${mlLabel} · ${mlConf}
+                                <span class="engine-tag ml" title="Calibrated Dual-Encoder ML (915M)">
+                                    <i class="fa-solid fa-robot" aria-hidden="true"></i> Dual-Encoder ML: ${mlLabel} · ${mlConf}
                                 </span>
                                 ${fusionCase ? `<span class="engine-tag fusion-case">${fusionCase}</span>` : ""}
+                                ${aiKnowledgeBadge}
                             </div>
                             ${styleBadges ? `<div class="style-badges">${styleBadges}</div>` : ""}
                         </div>
@@ -1058,6 +1295,18 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
         let items = "";
         const seenUrls = new Set();
         let count = 0;
+        const formatCredBadge = (tier) => {
+            if (tier === "authoritative") {
+                return `<span class="cred-badge authoritative" title="Authoritative news / fact-check / official domain">Authoritative</span>`;
+            }
+            if (tier === "mainstream") {
+                return `<span class="cred-badge mainstream" title="Mainstream news outlet">Mainstream</span>`;
+            }
+            if (tier === "satire_or_low_credibility") {
+                return `<span class="cred-badge low-credibility" title="Satire or low-credibility domain">Satire/Low Cred</span>`;
+            }
+            return "";
+        };
         for (const src of rawSources) {
             if (!src || !src.url) continue;
             const safeSrcUrl = sanitizeHttpUrl(src.url);
@@ -1067,12 +1316,14 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
             const title = src.title || safeSrcUrl;
             let domain = "";
             try { domain = new URL(safeSrcUrl).hostname.replace(/^www\./, ''); } catch { domain = "Evidence"; }
+            const credPill = formatCredBadge(src.credibility_tier);
 
             items += `
                 <li>
                     <a href="${escapeHTML(safeSrcUrl)}" target="_blank" rel="noopener noreferrer" class="source-item-card" title="${escapeHTML(safeSrcUrl)}">
-                        <i class="fa-solid fa-earth-americas source-icon"></i>
+                        <i class="fa-solid fa-earth-americas source-icon" aria-hidden="true"></i>
                         <span class="source-link-text">${escapeHTML(title)}</span>
+                        ${credPill}
                         <span class="badge" style="font-size:0.7rem;">${escapeHTML(domain)}</span>
                     </a>
                 </li>
@@ -1082,11 +1333,18 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
         if (items) {
             sourcesHtml = `
                 <div class="sources-panel">
-                    <h4><i class="fa-solid fa-compass"></i> Verified Evidence Grounding Sources</h4>
+                    <h4><i class="fa-solid fa-compass" aria-hidden="true"></i> Verified Evidence Grounding Sources</h4>
                     <ul class="sources-list">${items}</ul>
                 </div>
             `;
         }
+    } else if (claims.some(c => c.evidence_origin === "ai_knowledge")) {
+        sourcesHtml = `
+            <div class="ai-knowledge-notice" role="note">
+                <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                <span><strong>No live web sources retrieved:</strong> External search returned zero readable pages for this claim. The search stance reflects AI world-knowledge fallback (capped at WEAK evidence) combined with the local ML ensemble.</span>
+            </div>
+        `;
     }
 
     // Visual Forensic Investigation (Qwen VL / Gemini Vision)
@@ -1096,7 +1354,7 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
         try { rawFa = JSON.parse(rawFa); } catch { rawFa = null; }
     }
     const fa = rawFa;
-    if (fa && typeof fa === "object") {
+    if (fa && typeof fa === "object" && !Array.isArray(fa) && (fa.verdict || fa.summary || (Array.isArray(fa.red_flags) && fa.red_flags.length > 0))) {
         const allowedForensic = new Set(["LIKELY_FAKE", "LIKELY_REAL", "SUSPICIOUS", "UNVERIFIABLE"]);
         const rawFv = String(fa.verdict || "UNVERIFIABLE").toUpperCase();
         const fVerdict = allowedForensic.has(rawFv) ? rawFv : "UNVERIFIABLE";
@@ -1131,6 +1389,10 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
     const safeMsgId = (rawMsgId !== null && rawMsgId !== undefined && Number.isInteger(Number(rawMsgId)) && Number(rawMsgId) > 0)
         ? Number(rawMsgId)
         : null;
+    const existingVote = msg.user_feedback === "positive" || msg.user_feedback === "negative" ? msg.user_feedback : null;
+    const voteDisabledAttr = existingVote ? " disabled" : "";
+    const agreeActiveClass = existingVote === "positive" ? " active-positive" : "";
+    const disagreeActiveClass = existingVote === "negative" ? " active-negative" : "";
 
     row.innerHTML = `
         <div class="assistant-avatar" title="FNDS AI Verifier">
@@ -1149,7 +1411,7 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                             <span class="conf-label">Confidence</span>
                             <span class="conf-val">${confidenceText}</span>
                         </div>
-                        <div class="confidence-dial">
+                        <div class="confidence-dial" aria-hidden="true">
                             <svg width="58" height="58" viewBox="0 0 58 58">
                                 <circle class="dial-circle-bg" cx="29" cy="29" r="${radius}"></circle>
                                 <circle class="dial-circle-fill" cx="29" cy="29" r="${radius}"
@@ -1188,10 +1450,10 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                         <button type="button" class="btn-msg-action" data-action="export-result" data-msg-id="${safeMsgId}">
                             <i class="fa-solid fa-file-arrow-down"></i> Export HTML Report
                         </button>
-                        <button type="button" class="btn-msg-action" id="btn-agree-${safeMsgId}" data-action="vote-feedback" data-msg-id="${safeMsgId}" data-vote="positive">
+                        <button type="button" class="btn-msg-action${agreeActiveClass}" id="btn-agree-${safeMsgId}" data-action="vote-feedback" data-msg-id="${safeMsgId}" data-vote="positive"${voteDisabledAttr}>
                             <i class="fa-regular fa-thumbs-up"></i> Agree
                         </button>
-                        <button type="button" class="btn-msg-action" id="btn-disagree-${safeMsgId}" data-action="open-feedback-modal" data-msg-id="${safeMsgId}">
+                        <button type="button" class="btn-msg-action${disagreeActiveClass}" id="btn-disagree-${safeMsgId}" data-action="open-feedback-modal" data-msg-id="${safeMsgId}"${voteDisabledAttr}>
                             <i class="fa-regular fa-thumbs-down"></i> Disagree / Correct
                         </button>
                     ` : ""}
@@ -1355,13 +1617,12 @@ function connectWebSocket(sessionId) {
     const existing = sessionSockets.get(sessionId);
     if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
         if (sessionId === currentSessionId) {
-            ws = existing;
             if (existing.readyState === WebSocket.OPEN) {
                 modelStatusIndicator.className = "status-indicator online";
-                modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle"></i> Online`;
+                modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Online`;
             } else {
                 modelStatusIndicator.className = "status-indicator checking";
-                modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle"></i> Checking`;
+                modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Checking`;
             }
         }
         return;
@@ -1374,18 +1635,18 @@ function connectWebSocket(sessionId) {
     const socket = new WebSocket(`${protocol}//${host}/ws/${encodeURIComponent(sessionId)}`);
     sessionSockets.set(sessionId, socket);
     if (sessionId === currentSessionId) {
-        ws = socket;
         modelStatusIndicator.className = "status-indicator checking";
-        modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle"></i> Checking`;
+        modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Checking`;
     }
 
     socket.onopen = () => {
         if (sessionSockets.get(sessionId) !== socket) return;
+        wsReconnectAttempts.delete(sessionId);
+        wsLastPong.set(sessionId, Date.now());
         logger(`WebSocket connected for session ${sessionId.slice(0, 8)}`);
         if (sessionId === currentSessionId) {
-            ws = socket;
             modelStatusIndicator.className = "status-indicator online";
-            modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle"></i> Online`;
+            modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Online`;
         }
         startHeartbeat();
     };
@@ -1447,28 +1708,49 @@ function connectWebSocket(sessionId) {
             case "already_running":
                 rollbackPendingSubmission(sessionId);
                 if (isCurrent) {
-                    setProcessing(true);
+                    if (!isProcessing) setProcessing(true);
                     showToast(msg.message, "warning");
                 }
                 break;
             case "pong":
+                wsLastPong.set(sessionId, Date.now());
                 break;
         }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (ev) => {
         if (sessionSockets.get(sessionId) !== socket) return;
         sessionSockets.delete(sessionId);
-        logger(`WebSocket closed for session ${sessionId.slice(0, 8)}`);
+        wsLastPong.delete(sessionId);
+        const rolledBack = rollbackPendingSubmission(sessionId);
+        logger(`WebSocket closed for session ${sessionId.slice(0, 8)} (code=${ev?.code ?? "?"})`);
         if (sessionId === currentSessionId) {
-            ws = null;
             modelStatusIndicator.className = "status-indicator offline";
-            modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle"></i> Offline`;
+            modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Offline`;
             if (activeRuns.has(sessionId)) {
                 activeRuns.delete(sessionId);
                 updateSidebarRunningIndicators();
                 setProcessing(false);
-                showToast("Connection lost during analysis. Please retry.", "error");
+                if (rolledBack) {
+                    showToast("Connection lost before analysis started. Your draft was restored.", "error");
+                } else {
+                    showToast("Connection lost during analysis. Reconnecting...", "error");
+                }
+            }
+            // Schedule bounded exponential-backoff reconnect for the active session
+            const prevTimer = wsReconnectTimers.get(sessionId);
+            if (prevTimer) clearTimeout(prevTimer);
+            const attempt = (wsReconnectAttempts.get(sessionId) || 0) + 1;
+            if (ev?.code !== 1008 && attempt <= MAX_WS_RECONNECT_ATTEMPTS) {
+                wsReconnectAttempts.set(sessionId, attempt);
+                const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 15000);
+                const timerId = setTimeout(() => {
+                    wsReconnectTimers.delete(sessionId);
+                    if (sessionId === currentSessionId && !sessionSockets.has(sessionId)) {
+                        connectWebSocket(sessionId);
+                    }
+                }, delayMs);
+                wsReconnectTimers.set(sessionId, timerId);
             }
         } else {
             activeRuns.delete(sessionId);
@@ -1487,10 +1769,16 @@ function connectWebSocket(sessionId) {
 
 function closeSessionSocket(sessionId) {
     if (!sessionId) return;
+    const pendingTimer = wsReconnectTimers.get(sessionId);
+    if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        wsReconnectTimers.delete(sessionId);
+    }
+    wsReconnectAttempts.delete(sessionId);
+    wsLastPong.delete(sessionId);
     const old = sessionSockets.get(sessionId);
     if (old) {
         sessionSockets.delete(sessionId);
-        if (ws === old) ws = null;
         old.onopen = null;
         old.onmessage = null;
         old.onclose = null;
@@ -1511,8 +1799,15 @@ function startHeartbeat() {
             stopHeartbeat();
             return;
         }
-        sessionSockets.forEach((sock) => {
+        const now = Date.now();
+        sessionSockets.forEach((sock, sid) => {
             if (sock && sock.readyState === WebSocket.OPEN) {
+                const lastPong = wsLastPong.get(sid) || now;
+                if ((now - lastPong) > 35000) {
+                    logger(`WebSocket pong timeout for session ${sid.slice(0, 8)} — forcing reconnect`);
+                    try { sock.close(); } catch { /* ignore */ }
+                    return;
+                }
                 try {
                     sock.send(JSON.stringify({ type: "ping" }));
                 } catch { /* ignore */ }
@@ -1541,9 +1836,22 @@ function rollbackPendingSubmission(sessionId) {
     if (pending.userRow && pending.userRow.isConnected) {
         pending.userRow.remove();
     }
-    if (sessionId === currentSessionId && pending.clearDraft && pending.text && !chatInput.value.trim()) {
-        chatInput.value = pending.text;
-        autoGrowTextarea();
+    if (sessionId === currentSessionId && pending.clearDraft) {
+        if (pending.text && !chatInput.value.trim()) {
+            chatInput.value = pending.text;
+            autoGrowTextarea();
+        }
+        if (pending.imagePath && !uploadedImagePath) {
+            const safeImg = sanitizeUploadPath(pending.imagePath);
+            if (safeImg) {
+                uploadedImagePath = pending.imagePath;
+                imagePreview.src = safeImg;
+                imagePreviewContainer.style.display = "inline-flex";
+            }
+        }
+        if (!messagesWindow.querySelector(".message-row")) {
+            renderLandingState();
+        }
     }
     return true;
 }
@@ -1589,7 +1897,6 @@ async function ensureSocketAndSubmit(text, imagePath, url, clearDraft = true) {
     const targetSessionId = currentSessionId;
     const activeSock = sessionSockets.get(targetSessionId);
     if (activeSock && activeSock.readyState === WebSocket.OPEN) {
-        ws = activeSock;
         submitPipeline(text, imagePath, url, clearDraft);
         return;
     }
@@ -1608,7 +1915,6 @@ async function ensureSocketAndSubmit(text, imagePath, url, clearDraft = true) {
         return;
     }
     if (readySock && readySock.readyState === WebSocket.OPEN) {
-        ws = readySock;
         submitPipeline(text, imagePath, url, clearDraft);
     } else {
         clearRetrySpinners();
@@ -1631,6 +1937,10 @@ function handleSend() {
         showToast("Please write a claim or attach an image", "warning");
         return;
     }
+    if (text.length > MAX_WS_TEXT_CHARS) {
+        showToast(`Input is too long (${text.length.toLocaleString()} chars). Max is ${MAX_WS_TEXT_CHARS.toLocaleString()} characters.`, "warning");
+        return;
+    }
 
     ensureSocketAndSubmit(text, imagePath, url, true);
 }
@@ -1641,6 +1951,19 @@ function submitPipeline(text, imagePath, url, clearDraft = true) {
     if (!sid || !activeSock || activeSock.readyState !== WebSocket.OPEN) {
         clearRetrySpinners();
         showToast("Verification socket is not open. Please retry.", "error");
+        setProcessing(false);
+        return;
+    }
+
+    const payloadStr = JSON.stringify({
+        type: "analyze",
+        text: text,
+        image_path: imagePath,
+        url: url
+    });
+    if (new TextEncoder().encode(payloadStr).length > MAX_WS_PAYLOAD_SAFE_BYTES) {
+        clearRetrySpinners();
+        showToast("Submission exceeds maximum message size (56 KB). Please shorten the text.", "warning");
         setProcessing(false);
         return;
     }
@@ -1659,12 +1982,7 @@ function submitPipeline(text, imagePath, url, clearDraft = true) {
 
     try {
         // 1. Send payload to socket first; roll back UI lock if send fails
-        activeSock.send(JSON.stringify({
-            type: "analyze",
-            text: text,
-            image_path: imagePath,
-            url: url
-        }));
+        activeSock.send(payloadStr);
     } catch (err) {
         logger("WebSocket send failed", err);
         activeRuns.delete(sid);
@@ -1726,19 +2044,26 @@ function setProcessing(active) {
     }
     
     const fileUploadButtonLabel = document.querySelector(".btn-file-upload");
+    if (imageUpload) {
+        imageUpload.disabled = active;
+    }
     if (fileUploadButtonLabel) {
         fileUploadButtonLabel.style.pointerEvents = active ? "none" : "auto";
         fileUploadButtonLabel.style.opacity = active ? 0.5 : 1;
+        fileUploadButtonLabel.setAttribute("tabindex", active ? "-1" : "0");
+        fileUploadButtonLabel.setAttribute("aria-disabled", String(active));
     }
 
     if (active) {
         progressStepText.textContent = "Initializing verification...";
         progressPercent.textContent = "Step 1 of 6";
         progressBarFill.style.width = "8%";
+        progressBarFill.setAttribute("aria-valuenow", "8");
         progressMessage.textContent = "Starting verification pipeline...";
         progressContainer.style.display = "block";
     } else {
         progressContainer.style.display = "none";
+        progressBarFill.setAttribute("aria-valuenow", "0");
         document.querySelectorAll(".btn-retry-prompt i.fa-spin").forEach(ic => ic.classList.remove("fa-spin"));
     }
 }
@@ -1757,7 +2082,7 @@ function updateProgressUI(msg) {
         } else if (step === total - 1) {
             title = "Cascading Fusion Decision Engine";
         } else if (step === total - 2) {
-            title = "Calibrated RoBERTa ML Inference";
+            title = "Calibrated Dual-Encoder ML Inference";
         } else {
             title = `Grounding Claim ${step - 1} via DuckDuckGo`;
         }
@@ -1765,6 +2090,7 @@ function updateProgressUI(msg) {
     progressStepText.textContent = title;
     progressPercent.textContent = `Step ${step} of ${total}`;
     progressBarFill.style.width = `${percent}%`;
+    progressBarFill.setAttribute("aria-valuenow", String(Math.round(percent)));
     progressMessage.textContent = msg.message || "Running verification steps...";
 }
 
@@ -1776,7 +2102,9 @@ function handlePipelineResult(data, sessionId = currentSessionId) {
 
     if (sessionId === currentSessionId) {
         setProcessing(false);
-        appendAssistantBubble(data);
+        if (data && typeof data === "object") {
+            appendAssistantBubble(data);
+        }
     } else {
         closeSessionSocket(sessionId);
         const verdictLabel = (data && data.verdict) ? String(data.verdict).toUpperCase() : "DONE";
@@ -1797,6 +2125,13 @@ function handlePipelineResult(data, sessionId = currentSessionId) {
 }
 
 function handlePipelineCancelled(sessionId = currentSessionId) {
+    // Ignore late synthetic "cancelled" reply when pipeline already finished & rendered result
+    if (!activeRuns.has(sessionId) && !pendingSubmissions.has(sessionId)) {
+        if (sessionId === currentSessionId && isProcessing) {
+            setProcessing(false);
+        }
+        return;
+    }
     bumpSessionEpoch(sessionId);
     activeRuns.delete(sessionId);
     sessionMessagesCache.delete(sessionId);
@@ -1863,13 +2198,23 @@ function handlePipelineError(errMsg, sessionId = currentSessionId) {
 
 // ── Export Results ───────────────────────────────────────────────────────────
 async function exportResult(messageId) {
+    const key = String(messageId);
+    if (pendingExports.has(key)) return;
+    pendingExports.add(key);
     try {
         showToast("Generating HTML report...", "info");
         const response = await fetch(`/api/export/${messageId}`, {
             method: "POST"
         });
         
-        if (!response.ok) throw new Error("Export generation failed");
+        if (!response.ok) {
+            let errMsg = `Export generation failed (HTTP ${response.status})`;
+            try {
+                const errJson = await response.json();
+                errMsg = formatApiErrorDetail(errJson.detail, errMsg);
+            } catch { /* non-JSON */ }
+            throw new Error(errMsg);
+        }
         
         const blob = await response.blob();
         const url = window.URL.createObjectURL(blob);
@@ -1883,7 +2228,9 @@ async function exportResult(messageId) {
         
         showToast("HTML report downloaded successfully", "success");
     } catch (e) {
-        showToast("Failed to export report", "error");
+        showToast(e.message || "Failed to export report", "error");
+    } finally {
+        pendingExports.delete(key);
     }
 }
 
@@ -1893,10 +2240,10 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
     const targetSessionId = sessionIdOverride || currentSessionId;
     if (!targetSessionId) {
         showToast("No active session found for feedback", "error");
-        return;
+        return false;
     }
     const voteKey = String(messageId);
-    if (pendingFeedbackVotes.has(voteKey)) return;
+    if (pendingFeedbackVotes.has(voteKey)) return false;
     pendingFeedbackVotes.add(voteKey);
 
     const agreeBtn = document.getElementById(`btn-agree-${messageId}`);
@@ -1911,6 +2258,7 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
     if (correctedVerdict) formData.append("corrected_verdict", correctedVerdict);
     if (note) formData.append("feedback_note", note);
 
+    let voteLocked = false;
     try {
         const resp = await fetch("/api/feedback", {
             method: "POST",
@@ -1918,11 +2266,16 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
         });
         let data = {};
         try { data = await resp.json(); } catch { /* non-JSON error */ }
+        if (resp.status === 409) {
+            voteLocked = true;
+            throw new Error(formatApiErrorDetail(data.detail, "Feedback already submitted for this message."));
+        }
         if (!resp.ok) {
             throw new Error(formatApiErrorDetail(data.detail, `Failed to submit feedback (HTTP ${resp.status})`));
         }
 
-        // Highlight the clicked button
+        voteLocked = true;
+        // Highlight the clicked button and invalidate cache so reload matches persisted vote
         if (type === "positive" && agreeBtn) {
             agreeBtn.classList.add("active-positive");
             if (disagreeBtn) disagreeBtn.classList.remove("active-negative");
@@ -1930,15 +2283,20 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
             disagreeBtn.classList.add("active-negative");
             if (agreeBtn) agreeBtn.classList.remove("active-positive");
         }
+        sessionMessagesCache.delete(targetSessionId);
 
         showToast(`Feedback recorded (Score: ${data.genuineness_score})`, "success");
         updateModelStatus();
+        return true;
     } catch (e) {
         showToast(e.message || "Failed to submit feedback", "error");
+        return false;
     } finally {
         pendingFeedbackVotes.delete(voteKey);
-        if (agreeBtn) agreeBtn.disabled = false;
-        if (disagreeBtn) disagreeBtn.disabled = false;
+        if (!voteLocked) {
+            if (agreeBtn) agreeBtn.disabled = false;
+            if (disagreeBtn) disagreeBtn.disabled = false;
+        }
     }
 }
 
@@ -1947,14 +2305,15 @@ function openFeedbackModal(messageId) {
     feedbackMessageId.value = messageId;
     feedbackSessionId.value = currentSessionId;
     feedbackNote.value = "";
-    feedbackModal.style.display = "flex";
+    const firstRadio = feedbackForm.querySelector('input[name="corrected_verdict"]');
+    openModal(feedbackModal, firstRadio);
 }
 
 function closeFeedbackModal() {
-    feedbackModal.style.display = "none";
+    closeModal(feedbackModal);
 }
 
-function handleFeedbackSubmit(e) {
+async function handleFeedbackSubmit(e) {
     e.preventDefault();
     const msgId = feedbackMessageId.value;
     const targetSessionId = feedbackSessionId.value || currentSessionId;
@@ -1967,8 +2326,10 @@ function handleFeedbackSubmit(e) {
     }
     const note = feedbackNote.value.trim();
 
-    closeFeedbackModal();
-    voteFeedback(msgId, type, corrected, note, targetSessionId);
+    const ok = await voteFeedback(msgId, type, corrected, note, targetSessionId);
+    if (ok) {
+        closeFeedbackModal();
+    }
 }
 
 
@@ -1978,13 +2339,42 @@ async function updateModelStatus() {
         const resp = await fetch("/api/model-status");
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
-        
-        statusRoberta.textContent = data.model_loaded ? "🟢 Loaded" : "⚠️ Local Model Absent";
-        statusRoberta.className = `badge ${data.model_loaded ? 'bg-success' : 'bg-warning'}`;
-        
-        statusFeedbackCount.textContent = `${data.unused_feedback_count} / ${data.retrain_threshold}`;
-        // Note: modelStatusIndicator tracks live WebSocket connectivity (set in ws.onopen/onclose)
-        // so updateModelStatus() only updates the RoBERTa model badge without clobbering WS state.
+
+        if (data.model_loaded) {
+            const info = (data.ensemble_info && typeof data.ensemble_info === "object") ? data.ensemble_info : {};
+            const rawParams = info.classifier_params_m ?? info.total_params_millions;
+            const paramsM = Number.isFinite(Number(rawParams))
+                ? `${Math.round(Number(rawParams))}M`
+                : null;
+            const devRaw = typeof info.device === "string" ? info.device.toUpperCase() : "";
+            const precRaw = typeof (info.dtype || info.precision) === "string"
+                ? String(info.dtype || info.precision).toUpperCase()
+                : "";
+            const hwPart = [devRaw, precRaw].filter(Boolean).join(" ");
+            const details = [paramsM, hwPart].filter(Boolean).join(" · ");
+            statusRoberta.textContent = details ? `🟢 ${details}` : "🟢 Loaded";
+            statusRoberta.title = info.ensemble_active
+                ? `Dual-Encoder Ensemble (${details || "Loaded"})`
+                : "Local ML Model Loaded";
+            statusRoberta.className = "badge bg-success";
+        } else {
+            statusRoberta.textContent = "⚠️ Local Model Absent";
+            statusRoberta.title = "Running in search-grounded mode";
+            statusRoberta.className = "badge bg-warning";
+        }
+
+        if (data.retrain_in_progress) {
+            statusFeedbackCount.textContent = "🔄 Retraining...";
+            statusFeedbackCount.className = "badge bg-warning";
+        } else if (data.retrain_available) {
+            statusFeedbackCount.textContent = `${data.unused_feedback_count} / ${data.retrain_threshold} · Ready`;
+            statusFeedbackCount.className = "badge bg-success";
+        } else {
+            statusFeedbackCount.textContent = `${data.unused_feedback_count} / ${data.retrain_threshold}`;
+            statusFeedbackCount.className = "badge";
+        }
+        // Note: modelStatusIndicator tracks live WebSocket connectivity (set in socket.onopen/onclose)
+        // so updateModelStatus() only updates the ML telemetry badges without clobbering WS state.
     } catch (e) {
         logger("Failed to update model status", e);
         if (statusRoberta) {
@@ -1998,11 +2388,12 @@ async function updateModelStatus() {
 // ── Delete Session Modal ─────────────────────────────────────────────────────
 function openDeleteModal(sessionId) {
     sessionToDelete = sessionId;
-    deleteModal.style.display = "flex";
+    const cancelBtn = deleteModal ? deleteModal.querySelector('[data-action="close-delete-modal"]') : null;
+    openModal(deleteModal, cancelBtn);
 }
 
 function closeDeleteModal() {
-    deleteModal.style.display = "none";
+    closeModal(deleteModal);
     sessionToDelete = null;
 }
 
@@ -2014,53 +2405,59 @@ confirmDeleteBtn.addEventListener("click", async () => {
     
     // Prevent double clicking
     confirmDeleteBtn.disabled = true;
-    confirmDeleteBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Deleting...`;
-
-    // Close modal
-    deleteModal.style.display = "none";
-    sessionToDelete = null;
-
-    // Clean up deleted session's background socket, run state, and cache
-    activeRuns.delete(idToDelete);
-    pendingSubmissions.delete(idToDelete);
-    sessionMessagesCache.delete(idToDelete);
-    closeSessionSocket(idToDelete);
-    updateSidebarRunningIndicators();
-
-    // If the active conversation was deleted, immediately detach currentSessionId so sends cannot target deleted session
-    if (wasActive) {
-        currentSessionId = null;
-        ws = null;
-        messagesWindow.innerHTML = "";
-        clearImageAttachment();
-        setProcessing(false);
-    }
+    confirmDeleteBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Deleting...`;
 
     try {
         const resp = await fetch(`/api/sessions/${encodeURIComponent(idToDelete)}`, {
             method: "DELETE"
         });
-        if (!resp.ok) throw new Error("Delete failed");
+        if (!resp.ok) throw new Error(`Delete failed (HTTP ${resp.status})`);
 
-        // Remove from pinned storage ONLY after server confirms deletion
+        // Close modal and clean up client state ONLY after server confirms deletion
+        closeDeleteModal();
+
+        activeRuns.delete(idToDelete);
+        pendingSubmissions.delete(idToDelete);
+        sessionMessagesCache.delete(idToDelete);
+        sessionTitleMap.delete(idToDelete);
+        sessionMutationEpoch.delete(idToDelete);
+        closeSessionSocket(idToDelete);
+        updateSidebarRunningIndicators();
+
+        if (wasActive && currentSessionId === idToDelete) {
+            currentSessionId = null;
+            messagesWindow.innerHTML = "";
+            clearImageAttachment();
+            setProcessing(false);
+        }
+
+        // Remove from pinned storage after server confirms deletion
         let pinned = getPinnedSessions();
         if (pinned.includes(idToDelete)) {
             pinned = pinned.filter(id => id !== idToDelete);
-            localStorage.setItem("pinnedSessions", JSON.stringify(pinned));
+            safeStorageSet("pinnedSessions", JSON.stringify(pinned));
         }
         
         showToast("Investigation deleted", "success");
         
-        // Reset search field if active
+        // Cancel any pending debounced search and reset search field
+        if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+        }
+        if (searchAbortController) {
+            searchAbortController.abort();
+            searchAbortController = null;
+        }
         if (searchInput) searchInput.value = "";
         
-        // Reload remaining sessions from server
+        // Reload remaining sessions from server (respect null on transient outage)
         const sessions = await loadSessions();
+        if (sessions === null) return;
         
-        if (!sessions || sessions.length === 0) {
+        if (sessions.length === 0) {
             await startNewSession();
         } else if (wasActive && currentSessionId === null) {
-            // Only redirect if user has not already switched to another session while DELETE was in flight
             const pinnedList = getPinnedSessions();
             const firstPinned = sessions.find(s => pinnedList.includes(s.id));
             const nextSession = firstPinned || sessions[0];
@@ -2072,15 +2469,8 @@ confirmDeleteBtn.addEventListener("click", async () => {
             }
         }
     } catch (e) {
-        showToast("Failed to delete session", "error");
-        const sessions = await loadSessions();
-        if (wasActive && currentSessionId === null) {
-            if (sessions && sessions.length > 0) {
-                await switchSession(sessions[0].id);
-            } else {
-                await startNewSession();
-            }
-        }
+        showToast(e.message || "Failed to delete session", "error");
+        closeDeleteModal();
     } finally {
         confirmDeleteBtn.disabled = false;
         confirmDeleteBtn.innerHTML = "Delete";
@@ -2101,22 +2491,34 @@ function showToast(message, type = "info") {
     };
     const safeType = Object.hasOwn(icons, type) ? type : "info";
 
+    // Cap concurrent visible toasts at MAX_VISIBLE_TOASTS
+    while (container.children.length >= MAX_VISIBLE_TOASTS) {
+        container.firstElementChild.remove();
+    }
+
     const toast = document.createElement("div");
     toast.className = `toast ${safeType}`;
-    
+    toast.setAttribute("role", safeType === "error" ? "alert" : "status");
+
     toast.innerHTML = `
-        <i class="fa-solid fa-${icons[safeType]} toast-icon"></i>
+        <i class="fa-solid fa-${icons[safeType]} toast-icon" aria-hidden="true"></i>
         <div class="toast-content">${escapeHTML(message)}</div>
+        <button type="button" class="toast-close-btn" aria-label="Dismiss notification">&times;</button>
     `;
-    
+
+    let dismissed = false;
+    const dismiss = () => {
+        if (dismissed) return;
+        dismissed = true;
+        toast.classList.add("toast-exit");
+        setTimeout(() => toast.remove(), 260);
+    };
+
+    const closeBtn = toast.querySelector(".toast-close-btn");
+    if (closeBtn) closeBtn.addEventListener("click", dismiss);
+
     container.appendChild(toast);
-    
-    setTimeout(() => {
-        toast.style.opacity = "0";
-        toast.style.transform = "translateX(20px)";
-        toast.style.transition = "all 0.3s ease";
-        setTimeout(() => toast.remove(), 300);
-    }, 4000);
+    setTimeout(dismiss, 4200);
 }
 
 
@@ -2131,9 +2533,13 @@ function handleEnterKey(e) {
 
 function detectURL(text) {
     if (!text) return null;
-    const regex = /https?:\/\/[^\s<>"']+/gi;
-    const matches = text.match(regex);
-    return matches ? matches[0].replace(/[.,);]+$/, "") : null;
+    const trimmed = text.trim();
+    // Only promote to top-level `url` when input is a standalone URL so backend's
+    // embedded-unsafe-URL text fallback isn't defeated on normal text mentioning a local URL.
+    if (/^https?:\/\/[^\s<>"']+$/i.test(trimmed)) {
+        return trimmed.replace(/[.,;]+$/, "");
+    }
+    return null;
 }
 
 function sanitizeHttpUrl(raw) {

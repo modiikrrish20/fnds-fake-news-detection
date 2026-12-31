@@ -26,13 +26,14 @@
     /* Specular Beveled Edges */
     --border-subtle: rgba(255, 255, 255, 0.7);
     --border-specular-top: rgba(255, 255, 255, 0.95);
+    --border-specular-soft: rgba(255, 255, 255, 0.6);
     --border-card: rgba(0, 0, 0, 0.06);
     --border-focus: rgba(0, 113, 227, 0.55);
 
-    /* Apple SF Pro Typography Colors */
+    /* Apple SF Pro Typography Colors (WCAG AA >= 4.5:1) */
     --text-primary: #1d1d1f;
     --text-secondary: #515154;
-    --text-tertiary: #86868b;
+    --text-tertiary: #636368;
 
     /* Apple System Colors */
     --brand-primary: #0071e3;
@@ -97,12 +98,13 @@
 
     --border-subtle: rgba(255, 255, 255, 0.09);
     --border-specular-top: rgba(255, 255, 255, 0.22);
+    --border-specular-soft: rgba(255, 255, 255, 0.14);
     --border-card: rgba(255, 255, 255, 0.08);
     --border-focus: rgba(94, 92, 230, 0.6);
 
     --text-primary: #f5f5f7;
     --text-secondary: #a1a1a6;
-    --text-tertiary: #6e6e73;
+    --text-tertiary: #98989f;
 
     --brand-primary: #2997ff;
     --brand-primary-hover: #47a3ff;
@@ -267,6 +269,7 @@ textarea:focus-visible,
     display: flex;
     width: 100vw;
     height: 100vh;
+    height: 100dvh;
     position: relative;
     z-index: 1;
     overflow: hidden;
@@ -280,6 +283,7 @@ textarea:focus-visible,
     width: 280px;
     min-width: 280px;
     height: calc(100vh - 24px);
+    height: calc(100dvh - 24px);
     background: var(--glass-tint);
     backdrop-filter: blur(14px) saturate(140%);
     -webkit-backdrop-filter: blur(14px) saturate(140%);
@@ -867,6 +871,7 @@ textarea:focus-visible,
     border-color: rgba(0, 113, 227, 0.3);
 }
 
+.suggestion-card .suggestion-title,
 .suggestion-card h3 {
     font-size: 0.86rem;
     font-weight: 700;
@@ -876,6 +881,7 @@ textarea:focus-visible,
     gap: 6px;
 }
 
+.suggestion-card .suggestion-desc,
 .suggestion-card p {
     font-size: 0.8rem;
     color: var(--text-tertiary);
@@ -887,7 +893,7 @@ textarea:focus-visible,
 .message-row {
     display: flex;
     width: 100%;
-    contain: content;
+    contain: layout style;
     animation: appleSlideUp 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -1204,21 +1210,21 @@ textarea:focus-visible,
 .verdict-banner.verdict-REAL {
     background: var(--v-real-bg);
     border-color: var(--v-real-border);
-    box-shadow: 0 4px 18px var(--v-real-glow), inset 0 1px 1px rgba(255, 255, 255, 0.6);
+    box-shadow: 0 4px 18px var(--v-real-glow), inset 0 1px 1px var(--border-specular-soft);
 }
 .verdict-banner.verdict-REAL .verdict-title { color: var(--v-real); }
 
 .verdict-banner.verdict-FAKE {
     background: var(--v-fake-bg);
     border-color: var(--v-fake-border);
-    box-shadow: 0 4px 18px var(--v-fake-glow), inset 0 1px 1px rgba(255, 255, 255, 0.6);
+    box-shadow: 0 4px 18px var(--v-fake-glow), inset 0 1px 1px var(--border-specular-soft);
 }
 .verdict-banner.verdict-FAKE .verdict-title { color: var(--v-fake); }
 
 .verdict-banner.verdict-MIXED {
     background: var(--v-mixed-bg);
     border-color: var(--v-mixed-border);
-    box-shadow: 0 4px 18px var(--v-mixed-glow), inset 0 1px 1px rgba(255, 255, 255, 0.6);
+    box-shadow: 0 4px 18px var(--v-mixed-glow), inset 0 1px 1px var(--border-specular-soft);
 }
 .verdict-banner.verdict-MIXED .verdict-title { color: var(--v-mixed); }
 
@@ -1482,6 +1488,68 @@ textarea:focus-visible,
     color: #d896ff;
 }
 
+.style-badge.discounted {
+    background: var(--v-mixed-bg);
+    color: var(--v-mixed);
+    border: 1px solid var(--v-mixed-border);
+}
+
+/* Source Credibility & Evidence Provenance Badges */
+.cred-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.cred-badge.authoritative {
+    background: var(--v-real-bg);
+    color: var(--v-real);
+    border: 1px solid var(--v-real-border);
+}
+
+.cred-badge.mainstream {
+    background: rgba(0, 113, 227, 0.1);
+    color: var(--brand-primary);
+    border: 1px solid rgba(0, 113, 227, 0.25);
+}
+
+.cred-badge.low-credibility {
+    background: var(--v-fake-bg);
+    color: var(--v-fake);
+    border: 1px solid var(--v-fake-border);
+}
+
+.cred-badge.ai-knowledge {
+    background: var(--v-mixed-bg);
+    color: var(--v-mixed);
+    border: 1px solid var(--v-mixed-border);
+}
+
+.ai-knowledge-notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--v-mixed-bg);
+    border: 1px solid var(--v-mixed-border);
+    color: var(--v-mixed);
+    font-size: 0.8rem;
+    line-height: 1.45;
+}
+
+.ai-knowledge-notice i {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
 /* 3. Visual Forensic Card (Qwen-VL) */
 .forensic-card {
     background: rgba(0, 113, 227, 0.04);
@@ -1742,11 +1810,11 @@ textarea:focus-visible,
 
 .progress-container {
     position: relative;
-    margin: 0 auto 8px auto;
-    width: calc(100% - 32px);
-    max-width: 640px;
+    margin: 0 auto 6px auto;
+    width: 100%;
+    max-width: 820px;
     flex-shrink: 0;
-    z-index: 20;
+    z-index: 26;
     animation: appleBounce 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -1776,6 +1844,7 @@ textarea:focus-visible,
 
 .progress-details {
     flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 5px;
@@ -1953,6 +2022,14 @@ textarea:focus-visible,
     background: rgba(255, 255, 255, 0.1);
 }
 
+.btn-file-upload:focus-within,
+.btn-file-upload:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 2px;
+    background: rgba(0, 113, 227, 0.08);
+    color: var(--brand-primary);
+}
+
 #chat-input {
     flex: 1;
     max-height: 180px;
@@ -2033,6 +2110,7 @@ textarea:focus-visible,
     align-items: center;
     gap: 12px;
     color: var(--text-primary);
+    pointer-events: none;
 }
 
 .dropzone-content i {
@@ -2127,10 +2205,18 @@ textarea:focus-visible,
     gap: 6px;
 }
 
-.form-group label {
+.verdict-fieldset {
+    border: none;
+    padding: 0;
+    margin: 0;
+}
+
+.form-group label,
+.verdict-fieldset legend {
     font-size: 0.8rem;
     font-weight: 600;
     color: var(--text-secondary);
+    margin-bottom: 4px;
 }
 
 .verdict-options {
@@ -2283,6 +2369,37 @@ textarea:focus-visible,
 .toast.warning i { color: var(--v-mixed-accent); }
 .toast.info i { color: var(--brand-primary); }
 
+.toast-content {
+    flex: 1;
+}
+
+.toast-close-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-tertiary);
+    cursor: pointer;
+    padding: 2px 5px;
+    border-radius: 6px;
+    font-size: 0.85rem;
+    line-height: 1;
+    transition: color 0.15s ease, background 0.15s ease;
+}
+
+.toast-close-btn:hover {
+    color: var(--text-primary);
+    background: rgba(0, 0, 0, 0.06);
+}
+
+[data-theme="dark"] .toast-close-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+}
+
+.toast.toast-exit {
+    opacity: 0;
+    transform: translateX(20px);
+    transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
 /* Responsive adjustments */
 @media (max-width: 900px) {
     .app-container {
@@ -2296,16 +2413,22 @@ textarea:focus-visible,
         left: 6px;
         z-index: 50;
         transform: translateX(calc(-100% - 10px));
+        visibility: hidden;
+        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0.25s;
         height: calc(100vh - 12px);
+        height: calc(100dvh - 12px);
     }
     .sidebar.open {
         transform: translateX(0);
+        visibility: visible;
+        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
     }
     .sidebar-close-btn {
         display: inline-flex;
     }
     .chat-area {
         height: calc(100vh - 12px);
+        height: calc(100dvh - 12px);
     }
 }
 
@@ -2333,6 +2456,31 @@ textarea:focus-visible,
     }
     .confidence-gauge-wrapper {
         align-self: flex-end;
+    }
+}
+
+.session-info:focus-visible,
+.verdict-option-label input:focus-visible + .verdict-btn {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 2px;
+}
+
+.toast {
+    max-width: min(420px, calc(100vw - 32px));
+}
+
+@media (hover: none) {
+    .session-actions {
+        display: flex;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
     }
 }
 

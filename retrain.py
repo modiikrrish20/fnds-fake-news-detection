@@ -597,13 +597,27 @@ def run_retrain(feedback_entries: list[dict], target: str = "auto") -> dict:
     overall_status = "success" if (succeeded and reload_ok) else ("error" if succeeded and not reload_ok else rep.get("status", "skipped"))
 
     used_ids_set = set()
+    primary_scheduled = any(role == "primary" for role, *_ in plan)
+    primary_succeeded = per_model_results.get("primary", {}).get("status") == "success"
+    en_id_set = {e["id"] for e in en_entries if e.get("id") is not None}
+
     for role, m_dir, t_path, batch_entries, _ in plan:
         res = per_model_results.get(role, {})
         if res.get("status") == "success":
             if res.get("used_feedback_ids") is not None:
-                used_ids_set.update(res["used_feedback_ids"])
+                role_ids = set(res["used_feedback_ids"])
             else:
-                used_ids_set.update(e["id"] for e in batch_entries if e.get("id") is not None)
+                role_ids = {e["id"] for e in batch_entries if e.get("id") is not None}
+            # In auto mode, if primary was scheduled and rejected/failed, do NOT mark
+            # English entries as consumed merely because multilingual replayed them.
+            if (
+                target not in ("primary", "multilingual", "both")
+                and role == "multilingual"
+                and primary_scheduled
+                and not primary_succeeded
+            ):
+                role_ids -= en_id_set
+            used_ids_set.update(role_ids)
 
     summary = {
         "status": overall_status,
@@ -802,62 +816,70 @@ def _swap_model(
     prev_backup_dir = f"{backup_model_dir}.prev"
     os.makedirs(BACKUP_DIR, exist_ok=True)
 
-    # Hold _load_lock for the entire atomic directory swap
+    # Hold _load_lock AND _infer_lock (matching ml_engine.reload_models lock ordering)
+    # so live accelerator forward passes never race with model teardown or cache clear.
+    infer_lock = getattr(ml_engine, "_infer_lock", None)
     with ml_engine._load_lock:
-        ml_engine._loaded = False
-        ml_engine._secondary_loaded = False
-        ml_engine._model = None
-        ml_engine._tokenizer = None
-        ml_engine._secondary_model = None
-        ml_engine._secondary_tokenizer = None
-        gc.collect()
-        if hasattr(ml_engine, "_empty_accelerator_cache"):
-            ml_engine._empty_accelerator_cache()
-
-        moved_old_to_backup = False
-        moved_prev_backup = False
-        swapped_new_in = False
-        temp_backup_path = os.path.join(BACKUP_DIR, f"{model_folder_name}_temperature.json")
-        backed_up_temp = False
+        if infer_lock is not None:
+            infer_lock.acquire()
         try:
-            # Back up temperature.json BEFORE moving target_dir (fixes inside-dir temp_path bug)
-            if os.path.isfile(temp_path):
-                shutil.copy2(temp_path, temp_backup_path)
-                backed_up_temp = True
+            ml_engine._loaded = False
+            ml_engine._secondary_loaded = False
+            ml_engine._model = None
+            ml_engine._tokenizer = None
+            ml_engine._secondary_model = None
+            ml_engine._secondary_tokenizer = None
+            gc.collect()
+            if hasattr(ml_engine, "_empty_accelerator_cache"):
+                ml_engine._empty_accelerator_cache()
 
-            if os.path.isdir(target_dir):
-                if os.path.isdir(prev_backup_dir):
-                    shutil.rmtree(prev_backup_dir)
-                if os.path.isdir(backup_model_dir):
-                    shutil.move(backup_model_dir, prev_backup_dir)
-                    moved_prev_backup = True
-                shutil.move(target_dir, backup_model_dir)
-                moved_old_to_backup = True
-                logger.info(f"📦 Current model backed up to models/backup/{model_folder_name}")
+            moved_old_to_backup = False
+            moved_prev_backup = False
+            swapped_new_in = False
+            temp_backup_path = os.path.join(BACKUP_DIR, f"{model_folder_name}_temperature.json")
+            backed_up_temp = False
+            try:
+                # Back up temperature.json BEFORE moving target_dir (fixes inside-dir temp_path bug)
+                if os.path.isfile(temp_path):
+                    shutil.copy2(temp_path, temp_backup_path)
+                    backed_up_temp = True
 
-            os.replace(tmp_dir, target_dir)
-            swapped_new_in = True
-            if new_temperature is not None and not temp_is_inside_target:
-                _save_temperature(new_temperature, dataset_size, temperature_path=temp_path)
-            if moved_prev_backup and os.path.isdir(prev_backup_dir):
-                shutil.rmtree(prev_backup_dir, ignore_errors=True)
-            logger.info(f"💾 New model atomically swapped into {target_dir}")
-        except Exception:
-            # Rollback completely even if failure occurred after os.replace(tmp_dir, target_dir)
-            if swapped_new_in and moved_old_to_backup and os.path.isdir(target_dir):
-                shutil.rmtree(target_dir, ignore_errors=True)
-            if moved_old_to_backup and not os.path.isdir(target_dir) and os.path.isdir(backup_model_dir):
-                shutil.move(backup_model_dir, target_dir)
-            if backed_up_temp and not temp_is_inside_target and os.path.isfile(temp_backup_path):
-                try:
-                    shutil.copy2(temp_backup_path, temp_path)
-                except OSError:
-                    pass
-            if moved_prev_backup and not os.path.isdir(backup_model_dir) and os.path.isdir(prev_backup_dir):
-                shutil.move(prev_backup_dir, backup_model_dir)
-            if os.path.isdir(tmp_dir):
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise
+                if os.path.isdir(target_dir):
+                    if os.path.isdir(prev_backup_dir):
+                        shutil.rmtree(prev_backup_dir)
+                    if os.path.isdir(backup_model_dir):
+                        shutil.move(backup_model_dir, prev_backup_dir)
+                        moved_prev_backup = True
+                    shutil.move(target_dir, backup_model_dir)
+                    moved_old_to_backup = True
+                    logger.info(f"📦 Current model backed up to models/backup/{model_folder_name}")
+
+                os.replace(tmp_dir, target_dir)
+                swapped_new_in = True
+                if new_temperature is not None and not temp_is_inside_target:
+                    _save_temperature(new_temperature, dataset_size, temperature_path=temp_path)
+                if moved_prev_backup and os.path.isdir(prev_backup_dir):
+                    shutil.rmtree(prev_backup_dir, ignore_errors=True)
+                logger.info(f"💾 New model atomically swapped into {target_dir}")
+            except Exception:
+                # Rollback completely even if failure occurred after os.replace(tmp_dir, target_dir)
+                if swapped_new_in and os.path.isdir(target_dir):
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                if moved_old_to_backup and not os.path.isdir(target_dir) and os.path.isdir(backup_model_dir):
+                    shutil.move(backup_model_dir, target_dir)
+                if backed_up_temp and not temp_is_inside_target and os.path.isfile(temp_backup_path):
+                    try:
+                        shutil.copy2(temp_backup_path, temp_path)
+                    except OSError:
+                        pass
+                if moved_prev_backup and not os.path.isdir(backup_model_dir) and os.path.isdir(prev_backup_dir):
+                    shutil.move(prev_backup_dir, backup_model_dir)
+                if os.path.isdir(tmp_dir):
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+        finally:
+            if infer_lock is not None:
+                infer_lock.release()
 
 
 def _calibrate_temperature(model, val_loader, device) -> float:

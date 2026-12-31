@@ -144,10 +144,14 @@ def score_predictions(
     prec = float(precision_score(y_true, preds, average="macro", zero_division=0))
     rec = float(recall_score(y_true, preds, average="macro", zero_division=0))
     fake_rec = float(recall_score(y_true, preds, pos_label=1, zero_division=0))
-    try:
-        auc = float(roc_auc_score(y_true, probs_fake))
-    except ValueError:
-        auc = 0.0
+    auc: float | None = None
+    if len(np.unique(y_true)) >= 2:
+        try:
+            raw_auc = float(roc_auc_score(y_true, probs_fake))
+            if np.isfinite(raw_auc):
+                auc = raw_auc
+        except ValueError:
+            auc = None
     ece = compute_ece(probs_fake, y_true, preds=preds)
     brier = float(brier_score_loss(y_true, probs_fake))
     cm = confusion_matrix(y_true, preds, labels=[0, 1]).tolist()
@@ -160,7 +164,7 @@ def score_predictions(
         "precision_macro": round(prec, 4),
         "recall_macro": round(rec, 4),
         "fake_recall": round(fake_rec, 4),
-        "roc_auc": round(auc, 4),
+        "roc_auc": round(auc, 4) if auc is not None else None,
         "ece": round(ece, 4),
         "brier_score": round(brier, 4),
         "confusion_matrix": cm,

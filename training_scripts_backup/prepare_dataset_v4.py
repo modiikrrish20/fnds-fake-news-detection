@@ -57,7 +57,7 @@ _INLINE_ARTIFACT_RE = re.compile(
     r"|\b(?:featured\s+image\s+(?:via|by|credit)[^.\n]{0,80}|getty\s+images|pic\.twitter\.com/\S+)"
     r"|\b(?:h/t|hat\s+tip)\s*:?\s*[^.\n]{1,60}"
     r"|\bvia\s*:\s*[^.\n]{1,60}"
-    r"|\b(?:associated\s+press|agence\s+france-presse|reuters|ap\s+photo)\b"
+    r"|\b(?:according\s+to\s+|reported\s+by\s+)?(?:associated\s+press|agence\s+france-presse|reuters|ap\s+photo)\s*(?:,\s*)?"
     r")",
     re.IGNORECASE,
 )
@@ -178,12 +178,15 @@ def augment_style_counterfactuals(train_df, ratio: float = 0.10, seed: int = 42)
     real_pool = en_short_med[en_short_med["label"] == 0]
     fake_pool = en_short_med[en_short_med["label"] == 1]
 
-    # Prefer sensational Fake samples when neutralizing
-    sens_fake_mask = fake_pool["text"].str.contains(
-        r"!|\b[A-Z]{5,}\b|\b(?:shocking|breaking|urgent|unbelievable|exposed|bombshell)\b",
-        case=False,
-        regex=True,
-        na=False,
+    # Prefer sensational Fake samples when neutralizing (keep ALL-CAPS pattern case-sensitive!)
+    sens_fake_mask = (
+        fake_pool["text"].str.contains(r"\b[A-Z]{5,}\b", case=True, regex=True, na=False)
+        | fake_pool["text"].str.contains(
+            r"!|\b(?:shocking|breaking|urgent|unbelievable|exposed|bombshell)\b",
+            case=False,
+            regex=True,
+            na=False,
+        )
     )
     sens_fake_pool = fake_pool[sens_fake_mask]
     if len(sens_fake_pool) < 10:

@@ -123,8 +123,9 @@ class _HTMLStripper(HTMLParser):
             self._skip_depth -= 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # Self-closing tags never open a skip block
-        return
+        # In HTML5, <script/> and <style/> are not void elements and open a raw-text block
+        if tag.lower() in ("script", "style"):
+            self._skip_depth += 1
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0:
@@ -156,13 +157,14 @@ def _strip_control_and_bidi(text: str) -> str:
 
 
 def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if an IP is loopback, private, link-local, metadata, multicast, reserved, or unspecified."""
+    """Return True if an IP is loopback, private, link-local, site-local, metadata, multicast, reserved, or unspecified."""
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
     return bool(
         ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
+        or getattr(ip_obj, "is_site_local", False)
         or ip_obj.is_multicast
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
@@ -373,8 +375,8 @@ def validate_public_url(url: str, resolve_dns: bool = True, strict_dns: bool = F
         raise ValueError("URL must be a non-empty string.")
 
     cleaned = url.strip()
-    if not cleaned or any(c in cleaned for c in ("\r", "\n", "\x00")):
-        raise ValueError("URL contains invalid control characters.")
+    if not cleaned or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in cleaned):
+        raise ValueError("URL contains invalid control or whitespace characters.")
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
@@ -395,7 +397,18 @@ def validate_public_url(url: str, resolve_dns: bool = True, strict_dns: bool = F
         raise ValueError("URL contains an invalid port number.")
     port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
 
-    host = (parsed.hostname or "").lower().strip(".")
+    raw_host = (parsed.hostname or "").lower().strip(".")
+    if not raw_host:
+        raise ValueError("URL is missing a valid hostname.")
+
+    # Normalize Unicode IDNA hostnames (e.g. ideographic full stop '\u3002' -> '.') before SSRF checks
+    if not raw_host.isascii():
+        try:
+            host = raw_host.encode("idna").decode("ascii").lower().strip(".")
+        except UnicodeError as exc:
+            raise ValueError("URL contains an invalid internationalized hostname.") from exc
+    else:
+        host = raw_host
     if not host:
         raise ValueError("URL is missing a valid hostname.")
 

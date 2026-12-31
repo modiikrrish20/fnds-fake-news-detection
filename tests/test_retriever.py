@@ -60,13 +60,13 @@ class TestEvidenceLevelClassifier(unittest.TestCase):
         )
         self.assertEqual(result, "MODERATE")
 
-    def test_moderate_inconclusive_with_sources(self):
-        """MODERATE for INCONCLUSIVE stance with ≥2 sources and confidence ≥ 0.6."""
+    def test_weak_inconclusive_with_zero_counts(self):
+        """INCONCLUSIVE with 0 supports and 0 contradicts must remain WEAK (never MODERATE)."""
         result = retriever.classify_evidence_level(
             source_count=3, supports_count=0, contradicts_count=0,
             stance="INCONCLUSIVE", confidence=0.7,
         )
-        self.assertEqual(result, "MODERATE")
+        self.assertEqual(result, "WEAK")
 
     def test_weak_low_confidence(self):
         """WEAK when confidence is low even with sources."""
@@ -387,7 +387,7 @@ class TestVerifyClaim(unittest.TestCase):
     @patch("retriever._generate_search_query")
     @patch("retriever._duckduckgo_search")
     def test_no_search_results_uses_ai_knowledge_fact_check(self, mock_search, mock_gen_query, mock_knowledge):
-        """When web search returns 0 results, decisive AI knowledge fact-check upgrades evidence to MODERATE."""
+        """When web search returns 0 results, AI knowledge check stays capped at WEAK with evidence_origin."""
         mock_gen_query.return_value = "Bill Gates number one billionaire"
         mock_search.return_value = []
         mock_knowledge.return_value = {
@@ -403,7 +403,8 @@ class TestVerifyClaim(unittest.TestCase):
             retriever.verify_claim("Bill Gates is the number one billionaire.")
         )
         self.assertEqual(result["stance"], "CONTRADICTS")
-        self.assertEqual(result["evidence_level"], "MODERATE")
+        self.assertEqual(result["evidence_level"], "WEAK")
+        self.assertEqual(result.get("evidence_origin"), "ai_knowledge")
         self.assertIn("Bill Gates", result["conclusion"])
         self.assertEqual(result["sources"], [])
 

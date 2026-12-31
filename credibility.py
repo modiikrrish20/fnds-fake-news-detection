@@ -137,6 +137,16 @@ TIER_SCORES: dict[str, float] = {
 }
 
 
+_MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    (
+        "co.uk", "gov.uk", "ac.uk", "org.uk", "me.uk", "nhs.uk",
+        "co.in", "gov.in", "ac.in", "nic.in", "org.in", "net.in", "res.in",
+        "com.au", "gov.au", "edu.au", "org.au", "net.au",
+        "co.nz", "co.jp", "co.za", "com.br", "com.sg", "com.cn",
+    )
+)
+
+
 def extract_domain(url: str) -> str:
     """Normalize an http(s) URL into its lowercase hostname without leading www./m./amp. prefixes."""
     if not url or not isinstance(url, str):
@@ -149,10 +159,13 @@ def extract_domain(url: str) -> str:
     else:
         # Inspect only prefix before path/query/fragment to distinguish explicit schemes from host:port or query params
         prefix = re.split(r"[/?#]", raw, maxsplit=1)[0]
-        if "://" in raw and raw.index("://") < len(prefix) + 3 and "://" in raw[: raw.index("://") + 3]:
-            scheme = raw.split("://", 1)[0].lower()
-            if scheme not in ("http", "https"):
-                return ""
+        if "://" in raw:
+            scheme_candidate = raw.split("://", 1)[0]
+            if _SCHEME_RE.match(scheme_candidate + ":"):
+                if scheme_candidate.lower() not in ("http", "https"):
+                    return ""
+            else:
+                raw = "https://" + raw
         elif _HOST_PORT_RE.match(raw):
             raw = "https://" + raw
         elif _SCHEME_RE.match(prefix):
@@ -171,9 +184,11 @@ def extract_domain(url: str) -> str:
     while changed:
         changed = False
         for prefix in ("www.", "m.", "amp."):
-            if host.startswith(prefix) and "." in host[len(prefix):]:
-                host = host[len(prefix):]
-                changed = True
+            if host.startswith(prefix):
+                remainder = host[len(prefix):]
+                if "." in remainder and remainder not in _MULTI_PART_PUBLIC_SUFFIXES:
+                    host = remainder
+                    changed = True
     return host
 
 
@@ -201,12 +216,14 @@ def is_factcheck_url(url: str) -> bool:
             raw = "https:" + raw
         elif not re.match(r"^https?://", raw, re.IGNORECASE):
             raw = "https://" + raw
-        path = (urlparse(raw).path or "").lower()
+        path = re.sub(r"^/+", "/", (urlparse(raw).path or "").lower())
     except Exception:
         path = ""
     for fc_dom, path_pref in FACTCHECK_PATH_PREFIXES:
-        if (domain == fc_dom or domain.endswith("." + fc_dom)) and path.startswith(path_pref):
-            return True
+        if domain == fc_dom or domain.endswith("." + fc_dom):
+            pref = path_pref.rstrip("/")
+            if path == pref or path.startswith(pref + "/"):
+                return True
     return False
 
 
@@ -221,7 +238,10 @@ def score_domain(url: str) -> dict:
     elif _matches_domain_set(domain, AUTHORITATIVE_DOMAINS):
         tier = "authoritative"
         score = TIER_SCORES[tier]
-    elif domain and any(domain.endswith(suf) or domain == suf.lstrip(".") for suf in OFFICIAL_SUFFIXES):
+    elif domain and any(
+        domain.endswith(suf) or ("." in suf.lstrip(".") and domain == suf.lstrip("."))
+        for suf in OFFICIAL_SUFFIXES
+    ):
         tier = "authoritative"
         score = 0.90
     elif _matches_domain_set(domain, MAINSTREAM_DOMAINS):
@@ -248,6 +268,7 @@ def summarize_sources(sources: list[dict]) -> dict:
             "authoritative_count": 0,
             "mainstream_count": 0,
             "low_credibility_count": 0,
+            "unknown_count": 0,
             "tier_summary": "none",
         }
 
@@ -295,6 +316,7 @@ def summarize_sources(sources: list[dict]) -> dict:
             "authoritative_count": 0,
             "mainstream_count": 0,
             "low_credibility_count": 0,
+            "unknown_count": 0,
             "tier_summary": "none",
         }
 

@@ -309,8 +309,9 @@ def evaluate_split(
     threshold: float,
 ) -> dict:
     logits_cpu, labels_cpu = collect_logits(model, loader, device)
+    fake_idx = _resolve_fake_index_for_eval(model)
     with torch.no_grad():
-        cal_probs = torch.softmax(logits_cpu / max(temperature, 1e-6), dim=-1)[:, 1].numpy()
+        cal_probs = torch.softmax(logits_cpu / max(temperature, 1e-6), dim=-1)[:, fake_idx].numpy()
     y_true = labels_cpu.numpy()
     preds = (cal_probs >= threshold).astype(int)
 
@@ -467,7 +468,7 @@ def main():
         print(f"ERROR: Validation file not found at {val_path}. Run prepare_dataset_v4.py first.")
         sys.exit(1)
 
-    val_df = pd.read_csv(val_path)
+    val_df = pd.read_csv(val_path).dropna(subset=["text", "label"]).reset_index(drop=True)
     if args.lang_filter and "lang" in val_df.columns:
         val_df = val_df[val_df["lang"] == args.lang_filter].reset_index(drop=True)
     val_df = _stratified_cap(val_df, args.max_val_samples)
@@ -512,7 +513,7 @@ def main():
         print(f"  Saved optimal threshold      -> {thresh_path}")
 
         if test_path.exists():
-            test_df = pd.read_csv(test_path)
+            test_df = pd.read_csv(test_path).dropna(subset=["text", "label"]).reset_index(drop=True)
             if args.lang_filter and "lang" in test_df.columns:
                 test_df = test_df[test_df["lang"] == args.lang_filter].reset_index(drop=True)
             test_df = _stratified_cap(test_df, args.max_val_samples)
@@ -528,7 +529,7 @@ def main():
         print(f"ERROR: Training file not found at {train_path}.")
         sys.exit(1)
 
-    train_df = pd.read_csv(train_path)
+    train_df = pd.read_csv(train_path).dropna(subset=["text", "label"]).reset_index(drop=True)
     if args.lang_filter and "lang" in train_df.columns:
         train_df = train_df[train_df["lang"] == args.lang_filter].reset_index(drop=True)
     train_df = _stratified_cap(train_df, args.max_train_samples)

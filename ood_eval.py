@@ -271,11 +271,13 @@ def run_ood_benchmark() -> dict:
 
     suite = build_ood_suite()
     results = []
+    failed_samples = 0
     t0 = time.perf_counter()
     for item in suite:
         txt = item["text"]
         cls = ml_engine.classify(txt)
         if cls is None:
+            failed_samples += 1
             continue
         style = ml_engine.analyze_style(txt)
         pred = 1 if cls["label"] == "Fake" else 0
@@ -367,6 +369,7 @@ def run_ood_benchmark() -> dict:
 
     return {
         "model_info": ml_engine.get_model_info(),
+        "failed_samples": failed_samples,
         "latency_ms_per_claim": round((elapsed * 1000.0) / max(1, len(results)), 2),
         "overall_ood": overall,
         "style_vs_veracity_2x2": style_2x2,

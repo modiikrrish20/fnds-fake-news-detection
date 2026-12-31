@@ -40,6 +40,11 @@ if not exist "venv\Scripts\activate.bat" (
 
 :: 3. Activate virtual environment
 call venv\Scripts\activate.bat
+if %errorlevel% neq 0 (
+    echo [ERROR] Failed to activate virtual environment.
+    pause
+    exit /b 1
+)
 
 :: 4. Install dependencies if stamp missing or when --update is passed
 set "DEPS_STAMP=venv\.deps_installed"
@@ -57,22 +62,27 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
-echo installed > "%DEPS_STAMP%"
 
-:: 5. Ensure Playwright Chromium browser is installed
+:: 5. Ensure Playwright Chromium browser is installed before writing stamp
 echo [3/3] Checking Playwright Chromium browser...
 playwright install chromium
 if %errorlevel% neq 0 (
     echo [WARN] Playwright Chromium installation failed; URL JS fallback may be limited.
+) else (
+    echo installed > "%DEPS_STAMP%"
 )
 
 :run_app
 :: 6. Launch Application
+if "%HOST%"=="" set "APP_HOST=127.0.0.1"
+if not "%HOST%"=="" set "APP_HOST=%HOST%"
+if "%PORT%"=="" set "APP_PORT=8000"
+if not "%PORT%"=="" set "APP_PORT=%PORT%"
 echo.
 echo ======================================================================
 echo   SUCCESS: Environment ready!
-echo   Starting FNDS Server at: http://127.0.0.1:8000
-echo   Open your browser and navigate to http://127.0.0.1:8000
+echo   Starting FNDS Server at: http://%APP_HOST%:%APP_PORT%
+echo   Open your browser and navigate to http://%APP_HOST%:%APP_PORT%
 echo   Press Ctrl+C in this terminal to stop the server.
 echo ======================================================================
 echo.

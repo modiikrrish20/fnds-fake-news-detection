@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: fnds-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -36,7 +40,7 @@ jobs:
 
       - name: Syntax check frontend JavaScript
         run: |
-          node --check frontend/script.js
+          node --check frontend/script.js frontend/theme-init.js
 
       - name: Run pytest suite
         env:
@@ -50,5 +54,4 @@ jobs:
       - name: Audit Python dependencies (advisory)
         continue-on-error: true
         run: |
-          pip install --quiet pip-audit
           pip-audit -r requirements.txt --desc off

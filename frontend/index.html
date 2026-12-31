@@ -11,8 +11,10 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" referrerpolicy="no-referrer">
     <!-- FontAwesome 6 for Icons (SRI-verified) -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==" crossorigin="anonymous" referrerpolicy="no-referrer">
+    <!-- Pre-paint theme bootstrap (eliminates dark-mode flash) -->
+    <script src="/static/theme-init.js?v=17"></script>
     <!-- Modern Stylesheet -->
-    <link rel="stylesheet" href="/static/style.css?v=14">
+    <link rel="stylesheet" href="/static/style.css?v=17">
 </head>
 <body>
     <!-- Ambient glowing mesh orbs -->
@@ -25,9 +27,9 @@
     <!-- Drag & Drop Viewport Overlay -->
     <div id="dropzone-overlay" class="dropzone-overlay">
         <div class="dropzone-content">
-            <i class="fa-solid fa-cloud-arrow-up"></i>
+            <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i>
             <h2>Drop Screenshot or Image Here</h2>
-            <p>Qwen-VL Vision will extract text and perform multimodal visual forensics</p>
+            <p>Vision Forensics will extract text and inspect visual authenticity</p>
         </div>
     </div>
 
@@ -38,8 +40,8 @@
             <div class="sidebar-header">
                 <div class="logo">
                     <div class="logo-merged-container">
-                        <div class="logo-badge-icon">
-                            <i class="fa-solid fa-shield-halved"></i>
+                        <div class="logo-badge-icon" aria-hidden="true">
+                            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
                         </div>
                         <span class="logo-text-merged">
                             FNDS<i class="fa-solid fa-magnifying-glass logo-lens" aria-hidden="true"></i>
@@ -69,7 +71,7 @@
                 <!-- Pinned Investigations Section -->
                 <div id="pinned-section" class="sessions-section" style="display: none;">
                     <div class="section-title">
-                        <i class="fa-solid fa-thumbtack"></i> PINNED
+                        <i class="fa-solid fa-thumbtack" aria-hidden="true"></i> PINNED
                     </div>
                     <ul id="pinned-sessions-list" class="sessions-list">
                         <!-- Dynamically populated by script.js -->
@@ -79,7 +81,7 @@
                 <!-- Regular History Section -->
                 <div class="sessions-section">
                     <div class="section-title">
-                        <i class="fa-solid fa-clock-rotate-left"></i> RECENT HISTORY
+                        <i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> RECENT HISTORY
                     </div>
                     <ul id="sessions-list" class="sessions-list">
                         <!-- Dynamically populated by script.js -->
@@ -90,13 +92,13 @@
             <!-- Live Model Telemetry Dock -->
             <div class="model-status-panel">
                 <div class="status-title">
-                    <span><i class="fa-solid fa-microchip"></i> Engine Telemetry</span>
+                    <span><i class="fa-solid fa-microchip" aria-hidden="true"></i> Engine Telemetry</span>
                     <span id="model-status-indicator" class="status-indicator checking">
-                        <i class="fa-solid fa-circle"></i> Checking
+                        <i class="fa-solid fa-circle" aria-hidden="true"></i> Checking
                     </span>
                 </div>
                 <div class="status-row">
-                    <span>RoBERTa Deep Model:</span>
+                    <span>Dual-Encoder ML:</span>
                     <span id="status-roberta" class="badge">Checking...</span>
                 </div>
                 <div class="status-row">
@@ -107,9 +109,9 @@
 
             <!-- Sidebar Controls Footer -->
             <div class="sidebar-footer">
-                <button id="theme-toggle" class="btn-footer-control" title="Toggle Theme">
-                    <i class="fa-solid fa-moon theme-icon-dark"></i>
-                    <i class="fa-solid fa-sun theme-icon-light"></i>
+                <button type="button" id="theme-toggle" class="btn-footer-control" title="Toggle Theme">
+                    <i class="fa-solid fa-moon theme-icon-dark" aria-hidden="true"></i>
+                    <i class="fa-solid fa-sun theme-icon-light" aria-hidden="true"></i>
                     <span class="theme-text">Light Mode</span>
                 </button>
             </div>
@@ -121,18 +123,18 @@
             <!-- Navigation Header -->
             <header class="chat-header">
                 <div style="display:flex; align-items:center; min-width:0; overflow:hidden; flex:1;">
-                    <button type="button" id="sidebar-toggle" class="sidebar-toggle-btn" title="Toggle Sidebar" aria-label="Toggle Sidebar">
+                    <button type="button" id="sidebar-toggle" class="sidebar-toggle-btn" title="Toggle Sidebar" aria-label="Toggle Sidebar" aria-controls="app-sidebar" aria-expanded="true">
                         <i class="fa-solid fa-bars" aria-hidden="true"></i>
                     </button>
                     <div class="chat-title-info">
                         <h2 id="current-chat-title">Hybrid Fact-Checking Canvas</h2>
-                        <p id="current-chat-subtitle">Dual-engine verification: Real-time web search grounding + calibrated RoBERTa AI</p>
+                        <p id="current-chat-subtitle">Dual-engine verification: Real-time web search grounding + calibrated Dual-Encoder ML (915M)</p>
                     </div>
                 </div>
             </header>
 
             <!-- Verification Messages Feed -->
-            <div id="messages-window" class="messages-window">
+            <div id="messages-window" class="messages-window" role="log" aria-live="polite" aria-relevant="additions">
                 <!-- Zero-State Hero Landing -->
                 <div class="chat-landing" id="chat-landing">
                     <div class="landing-icon">
@@ -143,49 +145,49 @@
                     
                     <div class="suggestions-grid">
                         <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="NASA confirmed a new asteroid heading towards Earth tomorrow">
-                            <h3><i class="fa-solid fa-meteor" style="color: #f43f5e;" aria-hidden="true"></i> Sensational Claim</h3>
-                            <p>"NASA confirmed a new asteroid heading towards Earth tomorrow"</p>
+                            <span class="suggestion-title"><i class="fa-solid fa-meteor" style="color: #f43f5e;" aria-hidden="true"></i> Sensational Claim</span>
+                            <span class="suggestion-desc">"NASA confirmed a new asteroid heading towards Earth tomorrow"</span>
                         </button>
                         <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="https://www.reuters.com/science/">
-                            <h3><i class="fa-solid fa-link" style="color: #6366f1;" aria-hidden="true"></i> News Portal Link</h3>
-                            <p>Verify claims and factual consistency from a web article</p>
+                            <span class="suggestion-title"><i class="fa-solid fa-link" style="color: #6366f1;" aria-hidden="true"></i> News Portal Link</span>
+                            <span class="suggestion-desc">Verify claims and factual consistency from a web article</span>
                         </button>
                         <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="COVID-19 vaccines have microchips inside them">
-                            <h3><i class="fa-solid fa-dna" style="color: #10b981;" aria-hidden="true"></i> Medical / Science Claim</h3>
-                            <p>"COVID-19 vaccines have microchips inside them"</p>
+                            <span class="suggestion-title"><i class="fa-solid fa-dna" style="color: #10b981;" aria-hidden="true"></i> Medical / Science Claim</span>
+                            <span class="suggestion-desc">"COVID-19 vaccines have microchips inside them"</span>
                         </button>
                         <button type="button" class="suggestion-card" data-action="trigger-upload">
-                            <h3><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Visual OCR</h3>
-                            <p>Upload a viral screenshot or photo for Qwen-VL forensics</p>
+                            <span class="suggestion-title"><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Visual OCR</span>
+                            <span class="suggestion-desc">Upload a viral screenshot or photo for Vision Forensics</span>
                         </button>
                     </div>
                 </div>
             </div>
 
-            <!-- Floating Pipeline Progress Stepper -->
-            <div id="progress-container" class="progress-container" style="display: none;">
-                <div class="progress-card">
-                    <div class="progress-spinner">
-                        <i class="fa-solid fa-circle-notch fa-spin"></i>
-                    </div>
-                    <div class="progress-details">
-                        <div class="progress-header">
-                            <span id="progress-step-text">Processing analysis...</span>
-                            <span id="progress-percent">Step 1 of 6</span>
-                        </div>
-                        <div class="progress-bar-wrapper">
-                            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
-                        </div>
-                        <p id="progress-message">Initializing verification pipeline...</p>
-                    </div>
-                    <button id="stop-btn" class="btn-stop" title="Stop current analysis">
-                        <i class="fa-solid fa-stop"></i> Stop
-                    </button>
-                </div>
-            </div>
-
-            <!-- Floating Command Input Dock -->
+            <!-- Floating Command Input Dock (Progress Stepper stacked directly above Input Container) -->
             <footer class="chat-footer">
+                <!-- Floating Pipeline Progress Stepper -->
+                <div id="progress-container" class="progress-container" role="status" aria-live="polite" style="display: none;">
+                    <div class="progress-card">
+                        <div class="progress-spinner" aria-hidden="true">
+                            <i class="fa-solid fa-circle-notch fa-spin"></i>
+                        </div>
+                        <div class="progress-details">
+                            <div class="progress-header">
+                                <span id="progress-step-text">Processing analysis...</span>
+                                <span id="progress-percent">Step 1 of 6</span>
+                            </div>
+                            <div class="progress-bar-wrapper">
+                                <div id="progress-bar-fill" class="progress-bar-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Verification progress" style="width: 0%"></div>
+                            </div>
+                            <p id="progress-message">Initializing verification pipeline...</p>
+                        </div>
+                        <button type="button" id="stop-btn" class="btn-stop" title="Stop current analysis">
+                            <i class="fa-solid fa-stop" aria-hidden="true"></i> Stop
+                        </button>
+                    </div>
+                </div>
+
                 <div class="input-container">
                     <!-- Image Preview Chip -->
                     <div id="image-preview-container" class="image-preview-container" style="display: none;">
@@ -194,18 +196,18 @@
                     </div>
 
                     <div class="input-row">
-                        <label for="image-upload" class="btn-file-upload" title="Upload image or screenshot for visual OCR">
+                        <label for="image-upload" class="btn-file-upload" tabindex="0" role="button" title="Upload image or screenshot for visual OCR" aria-label="Upload image or screenshot for visual OCR">
                             <i class="fa-solid fa-image" aria-hidden="true"></i>
                             <input type="file" id="image-upload" accept="image/jpeg,image/png,image/gif,image/webp" style="display: none;" aria-label="Upload image attachment">
                         </label>
-                        <textarea id="chat-input" rows="1" placeholder="Type a claim, paste a news URL, or drag & drop an image..." aria-label="Enter a claim or URL to verify"></textarea>
+                        <textarea id="chat-input" rows="1" maxlength="10000" placeholder="Type a claim, paste a news URL, or drag & drop an image..." aria-label="Enter a claim or URL to verify"></textarea>
                         <button type="button" id="send-btn" class="btn-send" title="Run verification" aria-label="Run verification">
                             <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
                         </button>
                     </div>
                 </div>
                 <div class="footer-info">
-                    Cascade Architecture: Real-Time Grounding + Calibrated RoBERTa + Qwen-VL Vision
+                    Cascade Architecture: Real-Time Grounding + Calibrated Dual-Encoder ML + Vision Forensics
                 </div>
             </footer>
         </main>
@@ -220,14 +222,14 @@
                 <button type="button" class="close-modal-btn" data-action="close-feedback-modal" title="Close modal" aria-label="Close feedback modal"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
             </div>
             <div class="modal-body">
-                <p>Help retrain our local FNDS RoBERTa model by submitting a verified correction.</p>
+                <p>Help improve our local FNDS Dual-Encoder model by submitting a verified correction.</p>
                 <form id="feedback-form">
                     <input type="hidden" id="feedback-message-id">
                     <input type="hidden" id="feedback-session-id">
                     <input type="hidden" id="feedback-type" value="negative">
 
-                    <div class="form-group">
-                        <label>What is the correct factual verdict?</label>
+                    <fieldset class="form-group verdict-fieldset">
+                        <legend>What is the correct factual verdict?</legend>
                         <div class="verdict-options">
                             <label class="verdict-option-label">
                                 <input type="radio" name="corrected_verdict" value="REAL">
@@ -238,7 +240,7 @@
                                 <span class="verdict-btn verdict-fake"><i class="fa-solid fa-circle-xmark" aria-hidden="true"></i> FAKE</span>
                             </label>
                         </div>
-                    </div>
+                    </fieldset>
 
                     <div class="form-group">
                         <label for="feedback-note">Explain the correction (links or sources increase genuineness score):</label>
@@ -274,6 +276,6 @@
     <!-- Toast Notifications Container -->
     <div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="Notifications"></div>
 
-    <script src="/static/script.js?v=15" defer></script>
+    <script src="/static/script.js?v=17" defer></script>
 </body>
 </html>
