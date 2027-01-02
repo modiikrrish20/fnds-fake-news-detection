@@ -13,6 +13,7 @@ All timestamps use ISO 8601 format. Session IDs are UUID4 strings; row IDs are a
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import os
 import time
@@ -138,6 +139,7 @@ def init_db():
                        SELECT MIN(id) FROM feedback GROUP BY session_id, message_id
                    )"""
             )
+            conn.commit()
         conn.executescript(SCHEMA_SQL)
         # Drop legacy redundant indexes if present
         conn.execute("DROP INDEX IF EXISTS idx_claim_cache_key")
@@ -542,9 +544,13 @@ def get_session_stats(session_id: str) -> dict:
     Returns message count and session duration in seconds.
     """
     with get_db() as conn:
-        # Message count (completed, non-cancelled messages only for anti-poisoning accuracy)
+        # Count completed, non-cancelled messages excluding 0ms conversational CHAT/NOT_A_CLAIM turns
+        # (prevents instant "hi" spam from inflating engagement scores to bypass anti-poisoning checks)
         count_row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM messages WHERE session_id = ? AND COALESCE(cancelled, 0) = 0",
+            """SELECT COUNT(*) as cnt FROM messages
+               WHERE session_id = ?
+                 AND COALESCE(cancelled, 0) = 0
+                 AND COALESCE(verdict, '') NOT IN ('CHAT', 'NOT_A_CLAIM')""",
             (session_id,),
         ).fetchone()
         message_count = count_row["cnt"] if count_row else 0
@@ -576,21 +582,32 @@ def get_session_stats(session_id: str) -> dict:
 # ── Cache Helpers ─────────────────────────────────────────────────────────────
 
 def get_cache(cache_key: str) -> dict | None:
-    """Retrieve a cached result by its SHA-256 cache key. Evicts corrupt JSON rows."""
+    """Retrieve a cached result by its SHA-256 cache key. Evicts corrupt/non-dict JSON or non-finite timestamps."""
     with get_db() as conn:
         row = conn.execute(
             "SELECT result_json, created_at FROM claim_cache WHERE cache_key = ?",
             (cache_key,),
         ).fetchone()
         if row:
+            created_at = row["created_at"]
+            if (
+                not isinstance(created_at, (int, float))
+                or isinstance(created_at, bool)
+                or not math.isfinite(float(created_at))
+            ):
+                conn.execute("DELETE FROM claim_cache WHERE cache_key = ?", (cache_key,))
+                return None
             try:
                 parsed = json.loads(row["result_json"])
             except (json.JSONDecodeError, TypeError):
                 conn.execute("DELETE FROM claim_cache WHERE cache_key = ?", (cache_key,))
                 return None
+            if not isinstance(parsed, dict):
+                conn.execute("DELETE FROM claim_cache WHERE cache_key = ?", (cache_key,))
+                return None
             return {
                 "result_json": parsed,
-                "created_at": row["created_at"],
+                "created_at": float(created_at),
             }
     return None
 
@@ -603,11 +620,12 @@ def delete_cache_key(cache_key: str) -> None:
 
 def set_cache(cache_key: str, result: dict, model_version: str, max_entries: int = 10_000) -> None:
     """Insert or replace a cache entry and enforce bounded cache size."""
+    serialized = json.dumps(result, allow_nan=False)
     with get_db() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO claim_cache (cache_key, result_json, model_version, created_at)
                VALUES (?, ?, ?, ?)""",
-            (cache_key, json.dumps(result), model_version, time.time()),
+            (cache_key, serialized, model_version, time.time()),
         )
         if max_entries > 0:
             cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM claim_cache").fetchone()

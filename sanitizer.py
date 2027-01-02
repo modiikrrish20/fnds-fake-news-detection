@@ -26,22 +26,40 @@ MAX_RAW_INPUT_LENGTH = MAX_INPUT_LENGTH * 4  # Hard cap before parsing to preven
 
 # Inline DOM event handlers (explicit allowlist avoids corrupting normal URL params like ?only=1 or ?online=true)
 _EVENT_HANDLER_RE = re.compile(
-    r"\bon(?:abort|afterprint|animation(?:end|iteration|start)|auxclick|before(?:print|unload|input|toggle)|"
-    r"blur|canplay(?:through)?|change|click|close|contextmenu|copy|cuechange|cut|dblclick|"
+    r"\bon(?:abort|afterprint|animation(?:end|iteration|start)|auxclick|before(?:match|print|unload|input|toggle)|"
+    r"blur|cancel|canplay(?:through)?|change|click|close|contentvisibilityautostatechange|contextmenu|copy|cuechange|cut|dblclick|"
     r"drag(?:end|enter|leave|over|start)?|drop|durationchange|emptied|ended|error|focus(?:in|out)?|"
     r"formdata|fullscreen(?:change|error)|gotpointercapture|hashchange|input|invalid|"
     r"key(?:down|press|up)|load(?:eddata|edmetadata|end|start)?|lostpointercapture|message(?:error)?|"
     r"mouse(?:down|enter|leave|move|out|over|up|wheel)|offline|online|page(?:hide|show)|paste|pause|"
-    r"play(?:ing)?|pointer(?:cancel|down|enter|leave|move|out|over|up)|popstate|progress|ratechange|"
+    r"play(?:ing)?|pointer(?:cancel|down|enter|leave|move|out|over|rawupdate|up)|popstate|progress|ratechange|"
     r"reset|resize|scroll(?:end)?|search|securitypolicyviolation|seek(?:ed|ing)|select(?:ionchange|start)?|"
     r"slotchange|stalled|storage|submit|suspend|timeupdate|toggle|touch(?:cancel|end|move|start)|"
     r"transition(?:cancel|end|run|start)|unload|volumechange|waiting|wheel)"
     r"\s*=\s*(?:\"[^\"]*\"|'[^']*'|`[^`]*`|[^\s>]+)",
     re.IGNORECASE,
 )
-_HTTP_URL_TOKEN_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
-# Dangling unclosed HTML tag at end of string (e.g., "<img src=x onerror=alert(1)")
-_DANGLING_TAG_RE = re.compile(r"<[a-zA-Z!/][^>]*$")
+_HTTP_URL_TOKEN_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+# Dangling unclosed HTML tag at end of string (avoids truncating math comparisons like "x<y is false")
+_DANGLING_TAG_RE = re.compile(
+    r"<(?:"
+    r"/[a-zA-Z][^>]*$"
+    r"|!--[^>]*$"
+    r"|!doctype\b[^>]*$"
+    r"|(?:script|style|iframe|object|embed|svg|math|img|image|video|audio|source|link|meta|base|"
+    r"form|input|button|textarea|select|a|div|span|p|br|hr|table|tr|td|th|ul|ol|li|h[1-6]|"
+    r"body|html|head|title|marquee|details|dialog|template|slot|frame|frameset|applet)\b[^>]*$"
+    r"|[a-zA-Z][a-zA-Z0-9-]*\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*\s*=[^>]*$"
+    r")",
+    re.IGNORECASE,
+)
+_HOST_PORT_SCHEME_LESS_RE = re.compile(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.?:\d+$")
+_EXPLICIT_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_SAFE_ATTR_IDENT_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+class DNSResolutionError(ValueError):
+    """Raised when strict DNS resolution fails due to a transient lookup/network error (distinct from SSRF blocks)."""
 
 # Common TLDs accepted for scheme-less bare domains without a path
 _COMMON_TLDS = (
@@ -88,22 +106,31 @@ _SECRET_ENV_KEYS = (
     "OPENCODE_ZEN_API_KEY",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
+    "TAVILY_API_KEY",
+    "SERPER_API_KEY",
     "ADMIN_API_KEY",
     "FNDS_API_KEY",
     "HF_TOKEN",
 )
 _SECRET_PREFIX_RE = re.compile(
-    r"\b(?:gsk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|sk-(?:or-v1-|proj-)?[A-Za-z0-9_-]{12,}|oc_sk_[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9._-]{12,})\b"
+    r"\b(?:gsk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|sk-(?:or-v1-|proj-)?[A-Za-z0-9_-]{12,}|oc_sk_[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9._-]{12,})\b"
 )
 _URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s:]+):([^/@\s]+)@", re.IGNORECASE)
+_URL_SINGLE_TOKEN_USERINFO_RE = re.compile(r"(https?://)([^/@\s:]+)@", re.IGNORECASE)
 _URL_QUERY_SECRET_RE = re.compile(
     r"([?&](?:key|api_key|apikey|token|access_token|secret|auth)=)([^&\s'\"<>]+)",
     re.IGNORECASE,
 )
 _AUTH_HEADER_SECRET_RE = re.compile(
-    r"((?:authorization\s*:\s*bearer|x-(?:api|admin)-key\s*:)\s*)([^\s'\"<>]+)",
+    r"((?:authorization\s*:\s*(?:bearer|basic)|x-(?:api|admin|goog-api)-key\s*:)\s*)([^\s'\"<>]+)",
     re.IGNORECASE,
 )
+
+_BLOCK_HTML_TAGS = frozenset({
+    "p", "div", "br", "hr", "li", "ul", "ol", "tr", "td", "th",
+    "h1", "h2", "h3", "h4", "h5", "h6", "section", "article",
+    "blockquote", "header", "footer", "nav", "main", "aside", "pre", "dt", "dd",
+})
 
 
 class _HTMLStripper(HTMLParser):
@@ -115,17 +142,26 @@ class _HTMLStripper(HTMLParser):
         self._skip_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in ("script", "style"):
+        tag_l = tag.lower()
+        if tag_l in ("script", "style"):
             self._skip_depth += 1
+        elif self._skip_depth == 0 and tag_l in _BLOCK_HTML_TAGS:
+            self._parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in ("script", "style") and self._skip_depth > 0:
+        tag_l = tag.lower()
+        if tag_l in ("script", "style") and self._skip_depth > 0:
             self._skip_depth -= 1
+        elif self._skip_depth == 0 and tag_l in _BLOCK_HTML_TAGS:
+            self._parts.append(" ")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # In HTML5, <script/> and <style/> are not void elements and open a raw-text block
-        if tag.lower() in ("script", "style"):
+        tag_l = tag.lower()
+        if tag_l in ("script", "style"):
             self._skip_depth += 1
+        elif self._skip_depth == 0 and tag_l in _BLOCK_HTML_TAGS:
+            self._parts.append(" ")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0:
@@ -220,6 +256,7 @@ def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
         if secret in out:
             out = out.replace(secret, "***REDACTED***")
     out = _URL_USERINFO_RE.sub(r"\1***:***@", out)
+    out = _URL_SINGLE_TOKEN_USERINFO_RE.sub(r"\1***@", out)
     out = _URL_QUERY_SECRET_RE.sub(r"\1***REDACTED***", out)
     out = _AUTH_HEADER_SECRET_RE.sub(r"\1***REDACTED***", out)
     out = _SECRET_PREFIX_RE.sub("***REDACTED***", out)
@@ -229,7 +266,13 @@ def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
 def escape_prompt_attr(value: str, max_chars: int = 120) -> str:
     """Sanitize a string for safe interpolation inside XML-like prompt attributes."""
     cleaned = _strip_control_and_bidi(str(value or ""))
-    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()[:max_chars]
+    cleaned = (
+        cleaned.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+        .strip()[:max_chars]
+    )
     return (
         cleaned.replace("&", "&amp;")
         .replace('"', "&quot;")
@@ -250,7 +293,8 @@ def wrap_untrusted_prompt_data(
     neutralizing closing tags and capping length to mitigate OWASP LLM01 prompt injection.
     """
     nonce = secrets.token_hex(4)
-    tag = f"{tag_name}_{nonce}"
+    safe_tag = _SAFE_ATTR_IDENT_RE.sub("", str(tag_name or "untrusted_input")) or "untrusted_input"
+    tag = f"{safe_tag}_{nonce}"
     cleaned = _strip_control_and_bidi(str(text or ""))
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars] + "\n[...truncated]"
@@ -258,8 +302,13 @@ def wrap_untrusted_prompt_data(
     cleaned = cleaned.replace("</", "<\\/")
     attr_str = ""
     if attrs:
-        attr_parts = [f'{k}="{escape_prompt_attr(v)}"' for k, v in attrs.items()]
-        attr_str = " " + " ".join(attr_parts)
+        attr_parts = []
+        for k, v in attrs.items():
+            safe_key = _SAFE_ATTR_IDENT_RE.sub("", str(k or ""))
+            if safe_key:
+                attr_parts.append(f'{safe_key}="{escape_prompt_attr(v)}"')
+        if attr_parts:
+            attr_str = " " + " ".join(attr_parts)
     return f"<{tag}{attr_str}>\n{cleaned}\n</{tag}>"
 
 
@@ -300,10 +349,18 @@ def sanitize_input(text: str) -> str:
                 return f"\x00URLTOKEN{idx}\x00"
 
             protected = _HTTP_URL_TOKEN_RE.sub(_stash_url, next_result)
-            stripper = _HTMLStripper()
-            stripper.feed(protected)
-            stripper.close()
-            next_result = stripper.get_text()
+            last_gt = protected.rfind(">")
+            if last_gt >= 0:
+                head = protected[: last_gt + 1]
+                tail = protected[last_gt + 1 :]
+                stripper = _HTMLStripper()
+                stripper.feed(head)
+                stripper.close()
+                # If an unclosed <script>/<style> remained open at end of head, drop tail too
+                clean_tail = "" if stripper._skip_depth > 0 else _DANGLING_TAG_RE.sub("", tail)
+                next_result = stripper.get_text() + clean_tail
+            else:
+                next_result = _DANGLING_TAG_RE.sub("", protected)
             for idx, orig_url in enumerate(saved_urls):
                 next_result = next_result.replace(f"\x00URLTOKEN{idx}\x00", orig_url)
             next_result = _DANGLING_TAG_RE.sub("", next_result)
@@ -354,9 +411,19 @@ def normalize_http_url(url: str) -> str:
         return ""
     if raw.startswith("//"):
         return "https:" + raw
-    if "://" not in raw and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
+    # Inspect only the authority/scheme prefix before path, query, or fragment
+    prefix = re.split(r"[/?#]", raw, maxsplit=1)[0]
+    if "://" in raw:
+        scheme_candidate = raw.split("://", 1)[0]
+        # Only treat as explicit scheme if "://" precedes any path/query/fragment
+        if scheme_candidate and not any(ch in scheme_candidate for ch in "/?#") and _EXPLICIT_SCHEME_RE.match(scheme_candidate + ":"):
+            return raw
         return "https://" + raw
-    return raw
+    if _HOST_PORT_SCHEME_LESS_RE.match(prefix):
+        return "https://" + raw
+    if _EXPLICIT_SCHEME_RE.match(prefix):
+        return raw
+    return "https://" + raw
 
 
 def validate_public_url(url: str, resolve_dns: bool = True, strict_dns: bool = False) -> str:
@@ -439,10 +506,10 @@ def validate_public_url(url: str, resolve_dns: bool = True, strict_dns: bool = F
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
             if strict_dns:
-                raise ValueError(f"Could not resolve hostname '{host}': {exc}") from exc
+                raise DNSResolutionError(f"Could not resolve hostname '{host}': {exc}") from exc
             return cleaned
         if strict_dns and not infos:
-            raise ValueError(f"Could not resolve hostname '{host}': no DNS records")
+            raise DNSResolutionError(f"Could not resolve hostname '{host}': no DNS records")
         for info in infos:
             addr = info[4][0]
             try:

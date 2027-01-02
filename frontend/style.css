@@ -41,8 +41,8 @@
     --brand-primary-glow: rgba(0, 113, 227, 0.28);
     --brand-gradient: linear-gradient(180deg, #0077ed 0%, #0071e3 100%);
 
-    /* Semantic Verdicts (Apple Human Interface Guidelines) */
-    --v-real: #248a3d;
+    /* Semantic Verdicts (Apple Human Interface Guidelines — WCAG AA >= 4.5:1) */
+    --v-real: #1b7330;
     --v-real-accent: #34c759;
     --v-real-glow: rgba(52, 199, 89, 0.25);
     --v-real-bg: rgba(52, 199, 89, 0.12);
@@ -54,7 +54,7 @@
     --v-fake-bg: rgba(255, 59, 48, 0.12);
     --v-fake-border: rgba(255, 59, 48, 0.32);
 
-    --v-mixed: #c96f00;
+    --v-mixed: #9a4f00;
     --v-mixed-accent: #ff9500;
     --v-mixed-glow: rgba(255, 149, 0, 0.25);
     --v-mixed-bg: rgba(255, 149, 0, 0.12);
@@ -296,15 +296,18 @@ textarea:focus-visible,
     padding: 16px 14px;
     position: relative;
     z-index: 20;
-    transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
     contain: layout style;
 }
 
 .sidebar.collapsed {
     transform: translateX(calc(-100% - 20px));
     position: absolute;
+    top: 12px;
+    left: 12px;
     visibility: hidden;
     pointer-events: none;
+    transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0.24s;
 }
 
 .sidebar-close-btn {
@@ -529,9 +532,24 @@ textarea:focus-visible,
     gap: 4px;
     font-size: 0.68rem;
     font-weight: 600;
-    color: #38bdf8;
+    color: var(--brand-primary);
     margin-right: 4px;
     flex-shrink: 0;
+}
+
+[data-theme="dark"] .session-running-badge {
+    color: #38bdf8;
+}
+
+.session-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px 10px;
+    color: var(--text-tertiary);
+    font-size: 0.8rem;
+    cursor: default;
+    user-select: none;
 }
 
 .session-item:hover {
@@ -562,7 +580,8 @@ textarea:focus-visible,
 }
 
 .session-item:hover .session-actions,
-.session-item.active .session-actions {
+.session-item.active .session-actions,
+.session-item:focus-within .session-actions {
     display: flex;
 }
 
@@ -584,72 +603,18 @@ textarea:focus-visible,
     background: rgba(255, 255, 255, 0.12);
 }
 
+.btn-pin-session.is-pinned {
+    color: var(--v-mixed);
+}
+
+.btn-pin-session.is-pinned:hover {
+    color: var(--v-mixed);
+    background: var(--v-mixed-bg);
+}
+
 .btn-delete-session:hover {
     color: var(--v-fake);
     background: var(--v-fake-bg);
-}
-
-/* Engine Telemetry Panel */
-.model-status-panel {
-    background: var(--glass-card);
-    backdrop-filter: blur(20px);
-    border: 1px solid var(--border-subtle);
-    border-top: 1px solid var(--border-specular-top);
-    border-radius: 14px;
-    padding: 10px 12px;
-    margin-top: 8px;
-    margin-bottom: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    box-shadow: var(--shadow-card);
-}
-
-.status-title {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 0.74rem;
-    font-weight: 700;
-    color: var(--text-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-}
-
-.status-indicator {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 0.72rem;
-    font-weight: 700;
-    padding: 2px 7px;
-    border-radius: 999px;
-}
-
-.status-indicator.online {
-    background: var(--v-real-bg);
-    color: var(--v-real);
-    border: 1px solid var(--v-real-border);
-}
-
-.status-indicator.offline {
-    background: var(--v-fake-bg);
-    color: var(--v-fake);
-    border: 1px solid var(--v-fake-border);
-}
-
-.status-indicator.checking {
-    background: var(--v-mixed-bg);
-    color: var(--v-mixed);
-    border: 1px solid var(--v-mixed-border);
-}
-
-.status-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 0.76rem;
-    color: var(--text-tertiary);
 }
 
 .badge {
@@ -702,7 +667,9 @@ textarea:focus-visible,
 
 .chat-area {
     flex: 1;
+    min-width: 0;
     height: calc(100vh - 24px);
+    height: calc(100dvh - 24px);
     background: var(--glass-tint);
     backdrop-filter: blur(32px) saturate(190%);
     -webkit-backdrop-filter: blur(32px) saturate(190%);
@@ -738,6 +705,7 @@ textarea:focus-visible,
     font-size: 0.95rem;
     cursor: pointer;
     margin-right: 12px;
+    flex-shrink: 0;
     transition: all 0.18s ease;
 }
 
@@ -788,6 +756,10 @@ textarea:focus-visible,
     width: 100%;
     margin: 0 auto;
     scroll-behavior: smooth;
+}
+
+.messages-window.has-progress {
+    padding-bottom: 240px;
 }
 
 /* Apple Hero Landing State */
@@ -849,6 +821,7 @@ textarea:focus-visible,
 .suggestion-card {
     background: var(--glass-card);
     backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
     border: 1px solid var(--border-subtle);
     border-top: 1px solid var(--border-specular-top);
     border-radius: 16px;
@@ -940,6 +913,7 @@ textarea:focus-visible,
 
 .message-row.assistant .assistant-bubble-wrapper {
     flex: 1;
+    min-width: 0;
     max-width: 90%;
     display: flex;
     flex-direction: column;
@@ -948,6 +922,7 @@ textarea:focus-visible,
 
 /* User Message Bubble */
 .message-row.user .user-bubble-wrapper {
+    min-width: 0;
     max-width: 76%;
     display: flex;
     flex-direction: column;
@@ -1353,6 +1328,12 @@ textarea:focus-visible,
     padding: 12px 14px;
     border-bottom: 1px solid var(--border-card);
     color: var(--text-primary);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.verdict-table tbody tr:last-child td {
+    border-bottom: none;
 }
 
 .verdict-chip {
@@ -1363,6 +1344,7 @@ textarea:focus-visible,
     border-radius: 999px;
     font-size: 0.74rem;
     font-weight: 700;
+    white-space: nowrap;
 }
 
 .verdict-chip.real {
@@ -1404,12 +1386,6 @@ textarea:focus-visible,
     gap: 7px;
 }
 
-.fusion-flag {
-    font-size: 0.8rem;
-    color: var(--text-secondary);
-    font-style: italic;
-}
-
 .engine-breakdown {
     display: flex;
     flex-wrap: wrap;
@@ -1432,27 +1408,6 @@ textarea:focus-visible,
     background: rgba(0, 113, 227, 0.1);
     color: var(--brand-primary);
     border-color: rgba(0, 113, 227, 0.25);
-}
-
-.engine-tag.ml {
-    background: rgba(147, 51, 234, 0.1);
-    color: #9333ea;
-    border-color: rgba(147, 51, 234, 0.25);
-}
-
-[data-theme="dark"] .engine-tag.ml {
-    background: rgba(192, 132, 252, 0.14);
-    color: #c084fc;
-    border-color: rgba(192, 132, 252, 0.3);
-}
-
-.engine-tag.fusion-case {
-    background: rgba(0, 0, 0, 0.04);
-    color: var(--text-secondary);
-}
-
-[data-theme="dark"] .engine-tag.fusion-case {
-    background: rgba(255, 255, 255, 0.06);
 }
 
 .style-badges {
@@ -1550,7 +1505,7 @@ textarea:focus-visible,
     flex-shrink: 0;
 }
 
-/* 3. Visual Forensic Card (Qwen-VL) */
+/* 3. Visual Forensic Card */
 .forensic-card {
     background: rgba(0, 113, 227, 0.04);
     border: 1px solid rgba(0, 113, 227, 0.2);
@@ -1653,6 +1608,55 @@ textarea:focus-visible,
     border-top: 1px solid var(--border-card);
 }
 
+/* 3b. Conversational ("CHAT") & Non-Verifiable ("NOT_A_CLAIM") Bubbles */
+.chat-reply-bubble {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 18px !important;
+}
+
+.non-claim-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    background: rgba(0, 113, 227, 0.08);
+    color: var(--brand-primary);
+    border: 1px solid rgba(0, 113, 227, 0.22);
+}
+
+[data-theme="dark"] .non-claim-pill {
+    background: rgba(56, 189, 248, 0.12);
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.28);
+}
+
+.chat-reply-body {
+    font-size: 0.94rem;
+    line-height: 1.65;
+    color: var(--text-primary);
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.chat-reply-body strong {
+    font-weight: 650;
+    color: var(--text-primary);
+}
+
+.chat-reply-actions {
+    margin-top: 2px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-card);
+}
+
 /* 4. AI Synthesis Narrative Card */
 .ai-overview-card {
     background: var(--glass-card-elevated);
@@ -1681,14 +1685,16 @@ textarea:focus-visible,
     line-height: 1.6;
     color: var(--text-secondary);
     white-space: pre-line;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 .highlight-sweep {
     color: var(--text-primary);
     font-weight: 700;
-    background: rgba(0, 113, 227, 0.1);
-    padding: 1px 4px;
-    border-radius: 4px;
+    background: transparent;
+    padding: 0;
+    border-radius: 0;
 }
 
 .sensational-word {
@@ -1704,12 +1710,32 @@ textarea:focus-visible,
     gap: 8px;
 }
 
+.sources-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+}
+
 .sources-panel h4 {
     font-size: 0.74rem;
     font-weight: 700;
     letter-spacing: 0.04em;
     color: var(--text-tertiary);
     text-transform: uppercase;
+    margin: 0;
+}
+
+.sources-checked-at {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 .sources-list {
@@ -1720,18 +1746,23 @@ textarea:focus-visible,
     padding: 0;
 }
 
+.sources-list > li {
+    min-width: 0;
+}
+
 .source-item-card {
     background: var(--glass-card-elevated);
     border: 1px solid var(--border-card);
     border-radius: 10px;
-    padding: 8px 12px;
+    padding: 9px 12px;
     display: flex;
-    align-items: center;
-    gap: 10px;
+    flex-direction: column;
+    gap: 6px;
     text-decoration: none;
     color: var(--text-primary);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
     transition: all 0.18s ease;
+    min-width: 0;
 }
 
 .source-item-card:hover {
@@ -1741,14 +1772,55 @@ textarea:focus-visible,
     box-shadow: var(--shadow-card);
 }
 
+.source-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.source-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-left: 22px;
+}
+
+.source-domain-badge {
+    font-size: 0.7rem;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.source-date-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    background: rgba(128, 128, 128, 0.11);
+    border: 1px solid var(--border-card);
+    white-space: nowrap;
+}
+
 .source-icon {
     color: var(--text-tertiary);
     font-size: 0.88rem;
+    flex-shrink: 0;
 }
 
 .source-link-text {
     flex: 1;
+    min-width: 0;
     font-size: 0.82rem;
+    font-weight: 500;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1785,11 +1857,22 @@ textarea:focus-visible,
     transition: all 0.18s ease;
 }
 
-.btn-msg-action:hover {
+.btn-msg-action:hover:not(:disabled) {
     color: var(--text-primary);
     background: var(--glass-tint-active);
     border-color: rgba(0, 113, 227, 0.3);
     transform: translateY(-1px);
+}
+
+.btn-msg-action:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    transform: none;
+}
+
+.btn-msg-action.active-positive:disabled,
+.btn-msg-action.active-negative:disabled {
+    opacity: 0.85;
 }
 
 .btn-msg-action.active-positive {
@@ -1909,9 +1992,14 @@ textarea:focus-visible,
     transition: all 0.18s ease;
 }
 
-.btn-stop:hover {
+.btn-stop:hover:not(:disabled) {
     background: var(--v-fake);
     color: #ffffff;
+}
+
+.btn-stop:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
@@ -1930,6 +2018,12 @@ textarea:focus-visible,
     align-items: center;
     gap: 6px;
     z-index: 25;
+    pointer-events: none;
+}
+
+.chat-footer .progress-container,
+.chat-footer .input-container {
+    pointer-events: auto;
 }
 
 [data-theme="dark"] .chat-footer {
@@ -2089,6 +2183,7 @@ textarea:focus-visible,
     inset: 0;
     background: rgba(245, 246, 250, 0.9);
     backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
     display: none;
     align-items: center;
     justify-content: center;
@@ -2137,6 +2232,7 @@ textarea:focus-visible,
     inset: 0;
     background: rgba(0, 0, 0, 0.3);
     backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2150,6 +2246,7 @@ textarea:focus-visible,
     max-width: 440px;
     background: var(--glass-card-elevated);
     backdrop-filter: blur(32px) saturate(200%);
+    -webkit-backdrop-filter: blur(32px) saturate(200%);
     border: 1px solid var(--border-subtle);
     border-top: 1px solid var(--border-specular-top);
     border-radius: 20px;
@@ -2266,8 +2363,17 @@ textarea:focus-visible,
 
 .verdict-option-label input:checked + .verdict-btn {
     transform: scale(1.02);
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
-    filter: brightness(1.1);
+    border-width: 2px;
+    box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.22), 0 4px 14px rgba(0, 0, 0, 0.14);
+    filter: brightness(1.06);
+}
+
+.verdict-option-label input:disabled + .verdict-btn {
+    opacity: 0.42;
+    cursor: not-allowed;
+    filter: grayscale(0.4);
+    transform: none;
+    box-shadow: none;
 }
 
 .form-group textarea {
@@ -2300,6 +2406,12 @@ textarea:focus-visible,
     font-weight: 600;
     cursor: pointer;
     transition: all 0.18s ease;
+}
+
+.btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    pointer-events: none;
 }
 
 .btn-secondary {
@@ -2344,6 +2456,7 @@ textarea:focus-visible,
     pointer-events: auto;
     background: var(--glass-card-elevated);
     backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
     border: 1px solid var(--border-subtle);
     border-top: 1px solid var(--border-specular-top);
     border-radius: 14px;

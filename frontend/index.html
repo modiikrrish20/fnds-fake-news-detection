@@ -4,7 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
-    <title>FNDS — Hybrid Intelligence & Fact-Checking Canvas</title>
+    <title>FNDS — Fact-Checking Canvas</title>
+    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=21">
     <!-- Google Fonts: Outfit & Inter & JetBrains Mono -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,9 +13,9 @@
     <!-- FontAwesome 6 for Icons (SRI-verified) -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==" crossorigin="anonymous" referrerpolicy="no-referrer">
     <!-- Pre-paint theme bootstrap (eliminates dark-mode flash) -->
-    <script src="/static/theme-init.js?v=17"></script>
+    <script src="/static/theme-init.js?v=21"></script>
     <!-- Modern Stylesheet -->
-    <link rel="stylesheet" href="/static/style.css?v=17">
+    <link rel="stylesheet" href="/static/style.css?v=21">
 </head>
 <body>
     <!-- Ambient glowing mesh orbs -->
@@ -29,7 +30,7 @@
         <div class="dropzone-content">
             <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i>
             <h2>Drop Screenshot or Image Here</h2>
-            <p>Vision Forensics will extract text and inspect visual authenticity</p>
+            <p>Extract text and inspect image authenticity automatically</p>
         </div>
     </div>
 
@@ -89,24 +90,6 @@
                 </div>
             </div>
 
-            <!-- Live Model Telemetry Dock -->
-            <div class="model-status-panel">
-                <div class="status-title">
-                    <span><i class="fa-solid fa-microchip" aria-hidden="true"></i> Engine Telemetry</span>
-                    <span id="model-status-indicator" class="status-indicator checking">
-                        <i class="fa-solid fa-circle" aria-hidden="true"></i> Checking
-                    </span>
-                </div>
-                <div class="status-row">
-                    <span>Dual-Encoder ML:</span>
-                    <span id="status-roberta" class="badge">Checking...</span>
-                </div>
-                <div class="status-row">
-                    <span>Active Feedback:</span>
-                    <span id="status-feedback-count" class="badge">0 / 50</span>
-                </div>
-            </div>
-
             <!-- Sidebar Controls Footer -->
             <div class="sidebar-footer">
                 <button type="button" id="theme-toggle" class="btn-footer-control" title="Toggle Theme">
@@ -127,8 +110,8 @@
                         <i class="fa-solid fa-bars" aria-hidden="true"></i>
                     </button>
                     <div class="chat-title-info">
-                        <h2 id="current-chat-title">Hybrid Fact-Checking Canvas</h2>
-                        <p id="current-chat-subtitle">Dual-engine verification: Real-time web search grounding + calibrated Dual-Encoder ML (915M)</p>
+                        <h2 id="current-chat-title">Fact-Checking Canvas</h2>
+                        <p id="current-chat-subtitle">Real-time web search verification, source checking, and visual analysis</p>
                     </div>
                 </div>
             </header>
@@ -140,8 +123,8 @@
                     <div class="landing-icon">
                         <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
                     </div>
-                    <h1>Hybrid Fact-Checking & Deep News Analysis</h1>
-                    <p>Cross-examine viral news, scientific claims, and suspicious images instantly with dual-engine consensus grounding.</p>
+                    <h1>Fact-Checking & Deep News Analysis</h1>
+                    <p>Cross-examine viral news, scientific claims, articles, and suspicious images with real-time web evidence and source checks.</p>
                     
                     <div class="suggestions-grid">
                         <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="NASA confirmed a new asteroid heading towards Earth tomorrow">
@@ -157,8 +140,8 @@
                             <span class="suggestion-desc">"COVID-19 vaccines have microchips inside them"</span>
                         </button>
                         <button type="button" class="suggestion-card" data-action="trigger-upload">
-                            <span class="suggestion-title"><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Visual OCR</span>
-                            <span class="suggestion-desc">Upload a viral screenshot or photo for Vision Forensics</span>
+                            <span class="suggestion-title"><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Image Check</span>
+                            <span class="suggestion-desc">Upload a viral screenshot or photo to extract text and verify authenticity</span>
                         </button>
                     </div>
                 </div>
@@ -207,14 +190,14 @@
                     </div>
                 </div>
                 <div class="footer-info">
-                    Cascade Architecture: Real-Time Grounding + Calibrated Dual-Encoder ML + Vision Forensics
+                    Automated fact-checking with live web source verification and image analysis
                 </div>
             </footer>
         </main>
     </div>
 
     <!-- Modals -->
-    <!-- Feedback / Retraining Modal -->
+    <!-- Feedback Modal -->
     <div id="feedback-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title" style="display: none;">
         <div class="modal-content">
             <div class="modal-header">
@@ -222,7 +205,7 @@
                 <button type="button" class="close-modal-btn" data-action="close-feedback-modal" title="Close modal" aria-label="Close feedback modal"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
             </div>
             <div class="modal-body">
-                <p>Help improve our local FNDS Dual-Encoder model by submitting a verified correction.</p>
+                <p>Help improve verification accuracy by submitting a verified correction.</p>
                 <form id="feedback-form">
                     <input type="hidden" id="feedback-message-id">
                     <input type="hidden" id="feedback-session-id">
@@ -249,7 +232,7 @@
 
                     <div class="form-actions">
                         <button type="button" class="btn btn-secondary" data-action="close-feedback-modal">Cancel</button>
-                        <button type="submit" class="btn btn-primary">Submit Correction</button>
+                        <button type="submit" id="feedback-submit-btn" class="btn btn-primary">Submit Correction</button>
                     </div>
                 </form>
             </div>
@@ -276,6 +259,6 @@
     <!-- Toast Notifications Container -->
     <div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="Notifications"></div>
 
-    <script src="/static/script.js?v=17" defer></script>
+    <script src="/static/script.js?v=21" defer></script>
 </body>
 </html>

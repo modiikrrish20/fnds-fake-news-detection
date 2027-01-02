@@ -25,7 +25,10 @@ const pendingExports = new Set(); // messageId currently exporting
 const wsReconnectTimers = new Map(); // sessionId -> timeout id
 const wsReconnectAttempts = new Map(); // sessionId -> retry count
 const wsLastPong = new Map(); // sessionId -> timestamp ms
+const disconnectedActiveSessions = new Set(); // sessions whose WS dropped mid-analysis
+const stopFallbackTimers = new Map(); // sessionId -> 12s stall reconcile timer
 let isCreatingSession = false;
+let isSubmitting = false;
 let activeModalEl = null;
 let lastFocusedBeforeModal = null;
 const MAX_VISIBLE_TOASTS = 4;
@@ -96,7 +99,7 @@ function updateSidebarRunningIndicators() {
             badge = document.createElement("span");
             badge.className = "session-running-badge";
             badge.title = "Verification running in background";
-            badge.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i>`;
+            badge.innerHTML = `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>`;
             const actions = li.querySelector(".session-actions");
             if (actions) li.insertBefore(badge, actions);
             else li.appendChild(badge);
@@ -135,11 +138,6 @@ const progressBarFill = document.getElementById("progress-bar-fill");
 const progressMessage = document.getElementById("progress-message");
 const stopButton = document.getElementById("stop-btn");
 
-// Model Status panel references
-const modelStatusIndicator = document.getElementById("model-status-indicator");
-const statusRoberta = document.getElementById("status-roberta");
-const statusFeedbackCount = document.getElementById("status-feedback-count");
-
 // Feedback Modal references
 const feedbackModal = document.getElementById("feedback-modal");
 const feedbackForm = document.getElementById("feedback-form");
@@ -155,16 +153,38 @@ let sessionToDelete = null;
 // Drag & drop overlay reference
 const dropzoneOverlay = document.getElementById("dropzone-overlay");
 
+// Shared responsive sidebar helpers (used across init, session switching, and mobile tap)
+function syncSidebarInert() {
+    if (!sidebar) return;
+    if (window.innerWidth <= 900) {
+        const openNow = sidebar.classList.contains("open");
+        sidebar.inert = !openNow;
+        if (sidebarToggle) sidebarToggle.setAttribute("aria-expanded", String(openNow));
+    } else {
+        const collapsedNow = sidebar.classList.contains("collapsed");
+        sidebar.inert = collapsedNow;
+        if (sidebarToggle) sidebarToggle.setAttribute("aria-expanded", String(!collapsedNow));
+    }
+}
+
+function closeMobileSidebar() {
+    if (sidebar) sidebar.classList.remove("open");
+    const bd = document.getElementById("sidebar-backdrop");
+    if (bd) bd.classList.remove("active");
+    syncSidebarInert();
+}
+
+let resetDropzoneOverlay = () => {
+    if (dropzoneOverlay) dropzoneOverlay.classList.remove("active");
+};
+
 
 // ── Initialization ───────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
     // 1. Initial theme setup
     initTheme();
 
-    // 2. Load model status
-    updateModelStatus();
-
-    // 3. Load sessions & switch to active or create new (only when list truly empty, not on outage)
+    // 2. Load sessions & switch to active or create new (only when list truly empty, not on outage)
     loadSessions().then((sessions) => {
         if (sessions === null) return;
         if (sessions.length > 0) {
@@ -180,23 +200,6 @@ document.addEventListener("DOMContentLoaded", () => {
     // 4. Register event listeners
     const sidebarCloseBtn = document.getElementById("sidebar-close-btn");
     const sidebarBackdrop = document.getElementById("sidebar-backdrop");
-    const syncSidebarInert = () => {
-        if (!sidebar) return;
-        if (window.innerWidth <= 900) {
-            const openNow = sidebar.classList.contains("open");
-            sidebar.inert = !openNow;
-            sidebarToggle.setAttribute("aria-expanded", String(openNow));
-        } else {
-            const collapsedNow = sidebar.classList.contains("collapsed");
-            sidebar.inert = collapsedNow;
-            sidebarToggle.setAttribute("aria-expanded", String(!collapsedNow));
-        }
-    };
-    const closeMobileSidebar = () => {
-        sidebar.classList.remove("open");
-        if (sidebarBackdrop) sidebarBackdrop.classList.remove("active");
-        syncSidebarInert();
-    };
     syncSidebarInert();
 
     newChatButton.addEventListener("click", startNewSession);
@@ -295,7 +298,7 @@ document.addEventListener("DOMContentLoaded", () => {
             closeFeedbackModal();
             closeDeleteModal();
             closeMobileSidebar();
-            if (dropzoneOverlay) dropzoneOverlay.classList.remove("active");
+            resetDropzoneOverlay();
         }
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
             if (e.repeat) return;
@@ -339,7 +342,7 @@ document.addEventListener("DOMContentLoaded", () => {
             if (Number.isInteger(id) && id > 0) voteFeedback(id, vote);
         } else if (action === "open-feedback-modal") {
             const id = Number(el.dataset.msgId);
-            if (Number.isInteger(id) && id > 0) openFeedbackModal(id);
+            if (Number.isInteger(id) && id > 0) openFeedbackModal(id, el.dataset.verdict || "");
         }
     });
 });
@@ -398,6 +401,7 @@ function initTheme() {
             : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     }
     document.documentElement.setAttribute("data-theme", resolved);
+    document.documentElement.style.colorScheme = resolved;
     updateThemeUI(resolved);
 }
 
@@ -405,6 +409,7 @@ function toggleTheme() {
     const currentTheme = document.documentElement.getAttribute("data-theme");
     const newTheme = currentTheme === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", newTheme);
+    document.documentElement.style.colorScheme = newTheme;
     safeStorageSet("theme", newTheme);
     updateThemeUI(newTheme);
 }
@@ -430,18 +435,34 @@ function autoGrowTextarea() {
 // ── Session Management ───────────────────────────────────────────────────────
 async function loadSessions() {
     const mySeq = ++latestSessionsSeq;
+    const startEpochs = new Map(sessionMutationEpoch);
     try {
         const resp = await fetch("/api/sessions");
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
         const list = data.sessions || [];
+        const validIds = new Set();
         list.forEach(s => {
-            if (s && s.id && s.title) sessionTitleMap.set(s.id, s.title);
+            if (s && s.id) {
+                validIds.add(s.id);
+                if (s.title) sessionTitleMap.set(s.id, s.title);
+            }
         });
+        // Prune deleted/orphaned pinned IDs from localStorage
+        const existingPinned = getPinnedSessions();
+        const prunedPinned = existingPinned.filter(id => validIds.has(id));
+        if (prunedPinned.length !== existingPinned.length) {
+            safeStorageSet("pinnedSessions", JSON.stringify(prunedPinned));
+        }
         // Discard stale response if a newer loadSessions() or active search started after us
         if (mySeq !== latestSessionsSeq) return list;
-        if (searchInput && searchInput.value.trim()) return list;
-        renderSessionsList(list);
+        if (searchInput && searchInput.value.trim()) {
+            if (currentSessionId && sessionTitleMap.has(currentSessionId)) {
+                currentChatTitle.textContent = sessionTitleMap.get(currentSessionId);
+            }
+            return list;
+        }
+        renderSessionsList(list, startEpochs);
         return list;
     } catch (e) {
         if (mySeq === latestSessionsSeq) {
@@ -451,7 +472,7 @@ async function loadSessions() {
     }
 }
 
-function renderSessionsList(sessions) {
+function renderSessionsList(sessions, startEpochs = null) {
     sessionsList.innerHTML = "";
     pinnedSessionsList.innerHTML = "";
 
@@ -459,7 +480,7 @@ function renderSessionsList(sessions) {
     let hasPinned = false;
 
     if (!sessions || sessions.length === 0) {
-        sessionsList.innerHTML = `<li class="session-item" style="color:var(--text-tertiary); font-size:0.8rem; justify-content:center;">No previous sessions</li>`;
+        sessionsList.innerHTML = `<li class="session-empty">No previous sessions</li>`;
         pinnedSection.style.display = "none";
         return;
     }
@@ -469,7 +490,7 @@ function renderSessionsList(sessions) {
             sessionTitleMap.set(session.id, session.title);
         }
         const isPinned = pinnedIds.includes(session.id);
-        const li = createSessionDOM(session, isPinned);
+        const li = createSessionDOM(session, isPinned, startEpochs);
 
         if (isPinned) {
             pinnedSessionsList.appendChild(li);
@@ -479,12 +500,19 @@ function renderSessionsList(sessions) {
         }
     });
 
+    // Keep header title synced even when sidebar list is filtered by search
+    if (currentSessionId && sessionTitleMap.has(currentSessionId)) {
+        currentChatTitle.textContent = sessionTitleMap.get(currentSessionId);
+    }
+
     // Toggle pinned section visibility
     pinnedSection.style.display = hasPinned ? "block" : "none";
 }
 
-function createSessionDOM(session, isPinned) {
-    // Reconcile local activeRuns strictly against backend session.is_active (prevents stale UI deadlock)
+function createSessionDOM(session, isPinned, startEpochs = null) {
+    // Reconcile local activeRuns strictly against backend session.is_active (epoch-guarded against stale fetches)
+    const epochUnchanged = !startEpochs
+        || ((sessionMutationEpoch.get(session.id) || 0) === (startEpochs.get(session.id) || 0));
     if (session.is_active) {
         if (!activeRuns.has(session.id)) {
             activeRuns.set(session.id, {
@@ -495,7 +523,7 @@ function createSessionDOM(session, isPinned) {
                 stopping: false,
             });
         }
-    } else if (activeRuns.has(session.id) && !pendingSubmissions.has(session.id)) {
+    } else if (epochUnchanged && activeRuns.has(session.id) && !pendingSubmissions.has(session.id)) {
         activeRuns.delete(session.id);
         if (session.id === currentSessionId && isProcessing) {
             setProcessing(false);
@@ -513,7 +541,7 @@ function createSessionDOM(session, isPinned) {
         </div>
         ${running ? `<span class="session-running-badge" title="Verification running in background"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i></span>` : ""}
         <div class="session-actions">
-            <button type="button" class="btn-session-action btn-pin-session" title="${isPinned ? 'Unpin chat' : 'Pin chat'}" aria-label="${isPinned ? 'Unpin chat' : 'Pin chat'}">
+            <button type="button" class="btn-session-action btn-pin-session${isPinned ? ' is-pinned' : ''}" title="${isPinned ? 'Unpin' : 'Pin chat'}" aria-label="${isPinned ? 'Unpin' : 'Pin chat'}">
                 <i class="fa-solid fa-thumbtack${isPinned ? '' : ' fa-rotate-90'}" aria-hidden="true"></i>
             </button>
             <button type="button" class="btn-session-action btn-delete-session delete" title="Delete chat" aria-label="Delete chat">
@@ -522,14 +550,12 @@ function createSessionDOM(session, isPinned) {
         </div>
     `;
 
-    // Click or keyboard activate to switch session immediately (also closes mobile drawer if already active)
+    // Click or keyboard activate to switch session immediately (also closes mobile drawer cleanly)
     const activateSession = () => {
         if (session.id !== currentSessionId) {
             switchSession(session.id);
         } else {
-            sidebar.classList.remove("open");
-            const bd = document.getElementById("sidebar-backdrop");
-            if (bd) bd.classList.remove("active");
+            closeMobileSidebar();
         }
     };
     const infoEl = li.querySelector(".session-info");
@@ -659,13 +685,7 @@ async function switchSession(sessionId) {
     currentChatTitle.textContent = matchedTitle || sessionTitleMap.get(sessionId) || "New Chat";
 
     // Close sidebar on mobile
-    sidebar.classList.remove("open");
-    if (window.innerWidth <= 900) {
-        sidebar.inert = true;
-        sidebarToggle.setAttribute("aria-expanded", "false");
-    }
-    const bd = document.getElementById("sidebar-backdrop");
-    if (bd) bd.classList.remove("active");
+    closeMobileSidebar();
     clearImageAttachment();
 
     // Sync processing / progress bar UI strictly to the target session's state
@@ -690,6 +710,7 @@ async function switchSession(sessionId) {
             renderLandingState();
         }
     } else {
+        delete messagesWindow.dataset.historyLoaded;
         messagesWindow.innerHTML = "";
     }
 
@@ -704,42 +725,100 @@ async function switchSession(sessionId) {
         const data = await resp.json();
         const msgs = data.messages || [];
 
-        // Reconcile stale background run state against authoritative backend is_active flag (prevents deadlock)
+        // If user submitted or received updates while GET /messages was in flight, never clobber
+        // activeRuns with a stale is_active === false, and merge prior history on uncached sessions.
+        if ((sessionMutationEpoch.get(sessionId) || 0) !== startEpoch) {
+            if (
+                mySeq === latestSwitchSeq &&
+                currentSessionId === sessionId &&
+                cachedMsgs === undefined &&
+                !messagesWindow.dataset.historyLoaded &&
+                msgs.length > 0
+            ) {
+                const pending = pendingSubmissions.get(sessionId);
+                if (pending && pending.userRow && pending.userRow.isConnected) {
+                    let prior = msgs;
+                    const lastMsg = msgs[msgs.length - 1];
+                    if (
+                        lastMsg &&
+                        lastMsg.role === "user" &&
+                        String(lastMsg.content_text || lastMsg.text || "").trim() === String(pending.text || "").trim()
+                    ) {
+                        prior = msgs.slice(0, -1);
+                    }
+                    if (prior.length > 0) {
+                        const frag = document.createDocumentFragment();
+                        prior.forEach(msg => {
+                            if (msg.role === "user") {
+                                const uText = msg.content_text || msg.text || (msg.claims && msg.claims[0] ? msg.claims[0].claim : "") || (msg.claims_json && msg.claims_json[0] ? msg.claims_json[0].claim : "") || "";
+                                appendUserBubble(uText, msg.image_path, msg.url, frag);
+                            } else if (msg.role === "assistant") {
+                                appendAssistantBubble(msg, frag);
+                            }
+                        });
+                        messagesWindow.insertBefore(frag, pending.userRow);
+                        messagesWindow.dataset.historyLoaded = "1";
+                        scrollToBottom();
+                    }
+                } else if (!activeRuns.has(sessionId)) {
+                    // Run already finished while GET /messages was in flight — re-fetch authoritative complete history
+                    reconcileSessionAfterReconnect(sessionId);
+                } else {
+                    const firstRow = messagesWindow.querySelector(".message-row");
+                    if (firstRow) {
+                        const liveUserText = firstRow.querySelector(".message-text")?.textContent?.trim() || "";
+                        let prior = msgs;
+                        const lastMsg = msgs[msgs.length - 1];
+                        if (
+                            lastMsg &&
+                            lastMsg.role === "user" &&
+                            liveUserText &&
+                            String(lastMsg.content_text || lastMsg.text || "").trim() === liveUserText
+                        ) {
+                            prior = msgs.slice(0, -1);
+                        }
+                        if (prior.length > 0) {
+                            const frag = document.createDocumentFragment();
+                            prior.forEach(msg => {
+                                if (msg.role === "user") {
+                                    const uText = msg.content_text || msg.text || (msg.claims && msg.claims[0] ? msg.claims[0].claim : "") || (msg.claims_json && msg.claims_json[0] ? msg.claims_json[0].claim : "") || "";
+                                    appendUserBubble(uText, msg.image_path, msg.url, frag);
+                                } else if (msg.role === "assistant") {
+                                    appendAssistantBubble(msg, frag);
+                                }
+                            });
+                            messagesWindow.insertBefore(frag, firstRow);
+                            messagesWindow.dataset.historyLoaded = "1";
+                            scrollToBottom();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Epoch matched: safe to reconcile background run state against authoritative backend is_active flag
         if (data.is_active === false && activeRuns.has(sessionId) && !pendingSubmissions.has(sessionId)) {
             activeRuns.delete(sessionId);
             updateSidebarRunningIndicators();
             if (currentSessionId === sessionId) {
                 setProcessing(false);
             }
+        } else if (data.is_active === true && !activeRuns.has(sessionId)) {
+            activeRuns.set(sessionId, {
+                step: 1,
+                total: 6,
+                step_title: "Running verification...",
+                message: "🔄 Verification in progress...",
+                stopping: false,
+            });
+            updateSidebarRunningIndicators();
+            if (currentSessionId === sessionId && !isProcessing) {
+                setProcessing(true);
+                updateProgressUI(activeRuns.get(sessionId));
+            }
         }
 
-        // If user submitted a new message while GET /messages was in flight, prepend historical
-        // messages above the newly rendered local bubble instead of discarding history!
-        if ((sessionMutationEpoch.get(sessionId) || 0) !== startEpoch) {
-            const pending = pendingSubmissions.get(sessionId);
-            if (
-                pending &&
-                mySeq === latestSwitchSeq &&
-                currentSessionId === sessionId &&
-                msgs.length > 0 &&
-                pending.userRow &&
-                pending.userRow.isConnected &&
-                messagesWindow.querySelectorAll(".message-row").length <= 1
-            ) {
-                const frag = document.createDocumentFragment();
-                msgs.forEach(msg => {
-                    if (msg.role === "user") {
-                        const uText = msg.content_text || msg.text || (msg.claims && msg.claims[0] ? msg.claims[0].claim : "") || (msg.claims_json && msg.claims_json[0] ? msg.claims_json[0].claim : "") || "";
-                        appendUserBubble(uText, msg.image_path, msg.url, frag);
-                    } else if (msg.role === "assistant") {
-                        appendAssistantBubble(msg, frag);
-                    }
-                });
-                messagesWindow.insertBefore(frag, pending.userRow);
-                scrollToBottom();
-            }
-            return;
-        }
         cacheSessionMessages(sessionId, msgs);
 
         // Drop stale response if user already switched to another session
@@ -780,6 +859,7 @@ function runSessionSearch(query) {
     }
     // Invalidate any in-flight loadSessions() so it cannot overwrite search results
     latestSessionsSeq++;
+    const startEpochs = new Map(sessionMutationEpoch);
     const controller = new AbortController();
     searchAbortController = controller;
     fetch(`/api/sessions/search?q=${encodeURIComponent(query)}`, { signal: controller.signal })
@@ -789,7 +869,7 @@ function runSessionSearch(query) {
         })
         .then(data => {
             if (searchAbortController === controller) {
-                renderSessionsList(data.sessions || []);
+                renderSessionsList(data.sessions || [], startEpochs);
             }
         })
         .catch(err => {
@@ -811,8 +891,8 @@ const LANDING_STATE_HTML = `
         <div class="landing-icon">
             <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
         </div>
-        <h1>Hybrid Fact-Checking & Deep News Analysis</h1>
-        <p>Cross-examine viral news, scientific claims, and suspicious images instantly with dual-engine consensus grounding.</p>
+        <h1>Fact-Checking & Deep News Analysis</h1>
+        <p>Cross-examine viral news, scientific claims, articles, and suspicious images with real-time web evidence and source checks.</p>
         <div class="suggestions-grid">
             <button type="button" class="suggestion-card" data-action="use-suggestion" data-suggestion="NASA confirmed a new asteroid heading towards Earth tomorrow">
                 <span class="suggestion-title"><i class="fa-solid fa-meteor" style="color: #f43f5e;" aria-hidden="true"></i> Sensational Claim</span>
@@ -827,14 +907,15 @@ const LANDING_STATE_HTML = `
                 <span class="suggestion-desc">"COVID-19 vaccines have microchips inside them"</span>
             </button>
             <button type="button" class="suggestion-card" data-action="trigger-upload">
-                <span class="suggestion-title"><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Visual OCR</span>
-                <span class="suggestion-desc">Upload a viral screenshot or photo for Vision Forensics</span>
+                <span class="suggestion-title"><i class="fa-solid fa-image" style="color: #38bdf8;" aria-hidden="true"></i> Screenshot / Image Check</span>
+                <span class="suggestion-desc">Upload a viral screenshot or photo to extract text and verify authenticity</span>
             </button>
         </div>
     </div>
 `;
 
 function renderLandingState() {
+    messagesWindow.dataset.historyLoaded = "1";
     messagesWindow.innerHTML = LANDING_STATE_HTML;
 }
 
@@ -845,6 +926,7 @@ function useSuggestion(text) {
 }
 
 function renderChatHistory(messages, instant = false) {
+    messagesWindow.dataset.historyLoaded = "1";
     messagesWindow.classList.toggle("instant-render", instant);
     const frag = document.createDocumentFragment();
     messages.forEach(msg => {
@@ -878,17 +960,19 @@ function appendUserBubble(text, imagePath, url, targetContainer = messagesWindow
         imgTag = `<img src="${escapeHTML(safeImagePath)}" class="user-attachment-thumb" alt="Uploaded Attachment">`;
     }
 
-    let urlTag = "";
-    const safeUrl = sanitizeHttpUrl(url);
-    if (safeUrl) {
-        urlTag = `<div class="user-url-badge"><i class="fa-solid fa-link"></i> <a href="${escapeHTML(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:inherit; text-decoration: underline;">${escapeHTML(safeUrl)}</a></div>`;
-    }
-
     let cleanText = "";
     if (typeof text === "string") {
         cleanText = text.trim();
     } else if (text !== null && text !== undefined) {
         cleanText = String(text).trim();
+    }
+
+    let urlTag = "";
+    const safeUrl = sanitizeHttpUrl(url);
+    const textAsUrl = sanitizeHttpUrl(cleanText);
+    // Avoid duplicating a URL badge when the user message itself is just that standalone URL
+    if (safeUrl && textAsUrl !== safeUrl) {
+        urlTag = `<div class="user-url-badge"><i class="fa-solid fa-link"></i> <a href="${escapeHTML(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:inherit; text-decoration: underline;">${escapeHTML(safeUrl)}</a></div>`;
     }
 
     let textBubbleTag = "";
@@ -987,7 +1071,7 @@ function setupUserBubbleEvents(row, promptText, imagePath, url) {
             const editBox = document.createElement("div");
             editBox.className = "user-inline-edit-box";
             editBox.innerHTML = `
-                <textarea class="user-inline-textarea" rows="2" placeholder="Edit your claim or question...">${escapeHTML(promptText)}</textarea>
+                <textarea class="user-inline-textarea" rows="2" maxlength="${MAX_WS_TEXT_CHARS}" aria-label="Edit your claim or question" placeholder="Edit your claim or question...">${escapeHTML(promptText)}</textarea>
                 <div class="user-inline-buttons">
                     <button type="button" class="btn-inline-cancel">Cancel</button>
                     <button type="button" class="btn-inline-submit"><i class="fa-solid fa-paper-plane"></i> Send</button>
@@ -1026,6 +1110,10 @@ function setupUserBubbleEvents(row, promptText, imagePath, url) {
                 const newText = textarea.value.trim();
                 if (!newText && !imagePath) {
                     showToast("Please enter text or attach an image", "warning");
+                    return;
+                }
+                if (newText.length > MAX_WS_TEXT_CHARS) {
+                    showToast(`Input is too long (${newText.length.toLocaleString()} chars). Max is ${MAX_WS_TEXT_CHARS.toLocaleString()} characters.`, "warning");
                     return;
                 }
                 closeEditMode();
@@ -1106,9 +1194,24 @@ function fallbackCopy(text, callback) {
 function copyAssistantSummary(btn) {
     const row = btn.closest(".message-row.assistant");
     if (!row) return;
-    const body = row.querySelector(".ai-overview-body");
+    const body = row.querySelector(".ai-overview-body, .chat-reply-body");
     const textToCopy = body ? body.innerText.trim() : "";
-    copyTextToClipboard(textToCopy, btn, "Summary copied to clipboard!");
+    const toastMsg = row.querySelector(".chat-reply-body") ? "Copied to clipboard!" : "Summary copied to clipboard!";
+    copyTextToClipboard(textToCopy, btn, toastMsg);
+}
+
+function normalizeVerdict(raw) {
+    const up = String(raw || "UNVERIFIED").trim().toUpperCase();
+    if (up === "PARTIALLY TRUE" || up === "PARTIALLY_TRUE" || up === "MISLEADING") return "MIXED";
+    if (up === "REAL" || up === "FAKE" || up === "MIXED" || up === "UNVERIFIED") return up;
+    return "UNVERIFIED";
+}
+
+function parseConfidencePct(val) {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return null;
+    const num = Number(val);
+    if (!Number.isFinite(num)) return null;
+    return Math.max(0, Math.min(100, Math.round(num * 100)));
 }
 
 function appendAssistantBubble(msg, targetContainer = messagesWindow) {
@@ -1119,11 +1222,11 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
     if (msg.cancelled) {
         row.innerHTML = `
             <div class="assistant-avatar" title="FNDS AI Verifier">
-                <i class="fa-solid fa-shield-halved"></i>
+                <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
             </div>
             <div class="assistant-bubble-wrapper">
                 <div class="message-bubble bg-cancelled">
-                    <div class="message-text" style="color:var(--v-fake);"><i class="fa-solid fa-stop-circle"></i> <em>Investigation stopped by user</em></div>
+                    <div class="message-text" style="color:var(--v-fake);"><i class="fa-solid fa-stop-circle" aria-hidden="true"></i> <em>Investigation stopped by user.</em></div>
                 </div>
             </div>
         `;
@@ -1133,12 +1236,43 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
     }
 
     // Verdict color & symbol configuration (strict enum allowlist prevents class/HTML injection)
-    const allowedVerdicts = new Set(["REAL", "FAKE", "MIXED", "UNVERIFIED"]);
-    const rawVerdict = String(msg.verdict || "UNVERIFIED").toUpperCase();
-    const verdict = allowedVerdicts.has(rawVerdict) ? rawVerdict : "UNVERIFIED";
-    const confidencePct = (msg.confidence !== null && msg.confidence !== undefined && Number.isFinite(Number(msg.confidence)))
-        ? Math.round(Number(msg.confidence) * 100)
-        : null;
+    const rawVerdict = String(msg.verdict || "UNVERIFIED").trim().toUpperCase();
+
+    // Conversational ("CHAT") and Non-Verifiable ("NOT_A_CLAIM") replies:
+    // Clean ChatGPT-style response without verdict banner, confidence dial, claim table, or feedback buttons
+    if (rawVerdict === "CHAT" || rawVerdict === "NOT_A_CLAIM") {
+        let chatBody = escapeHTML(msg.conclusion || "");
+        chatBody = chatBody.replace(/(?:\\?\*){2,3}([^\n]+?)(?:\\?\*){2,3}/g, (match, p1) => {
+            const cleaned = p1.replace(/^(?:\\|\*)+|(?:\\|\*)+$/g, '').trim();
+            return cleaned ? `<strong>${cleaned}</strong>` : match;
+        });
+        const nonClaimPill = rawVerdict === "NOT_A_CLAIM"
+            ? `<div class="non-claim-pill"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> Not a Verifiable Claim</div>`
+            : "";
+
+        row.innerHTML = `
+            <div class="assistant-avatar" title="FNDS Assistant">
+                <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+            </div>
+            <div class="assistant-bubble-wrapper">
+                <div class="message-bubble chat-reply-bubble">
+                    ${nonClaimPill}
+                    <div class="chat-reply-body">${chatBody}</div>
+                    <div class="message-actions chat-reply-actions">
+                        <button type="button" class="btn-msg-action" data-action="copy-summary">
+                            <i class="fa-regular fa-copy" aria-hidden="true"></i> Copy
+                        </button>
+                    </div>
+                </div>
+            </div>
+        `;
+        targetContainer.appendChild(row);
+        if (targetContainer === messagesWindow) scrollToBottom();
+        return;
+    }
+
+    const verdict = normalizeVerdict(rawVerdict);
+    const confidencePct = parseConfidencePct(msg.confidence);
     const confidenceText = confidencePct !== null ? `${confidencePct}%` : "N/A";
     
     // Circular SVG dial values (radius 24, circumference 2 * PI * 24 ≈ 150.8)
@@ -1174,11 +1308,25 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
 
         if (uniqueEscaped.length > 0) {
             const pattern = uniqueEscaped.map(escapeRegExp).join("|");
-            const combinedRegex = new RegExp(`(?<![\\p{L}\\p{N}_])(${pattern})(?![\\p{L}\\p{N}_])`, 'giu');
-            bodyText = bodyText.split(/(<[^>]+>)/g).map(seg => {
-                if (!seg || (seg.startsWith("<") && seg.endsWith(">"))) return seg;
-                return seg.replace(combinedRegex, `<span class="sensational-word" title="Sensationalist phrasing detected">$1</span>`);
-            }).join("");
+            let combinedRegex = null;
+            try {
+                combinedRegex = new RegExp(`(?<![\\p{L}\\p{N}_])(${pattern})(?![\\p{L}\\p{N}_])`, 'giu');
+            } catch {
+                try {
+                    combinedRegex = new RegExp(`\\b(${pattern})\\b`, 'gi');
+                } catch {
+                    combinedRegex = null;
+                }
+            }
+            if (combinedRegex) {
+                bodyText = bodyText.split(/(<[^>]+>|&(?:#\d+|#x[\da-fA-F]+|[a-zA-Z]+);)/g).map(seg => {
+                    if (!seg) return seg;
+                    if ((seg.startsWith("<") && seg.endsWith(">")) || (seg.startsWith("&") && seg.endsWith(";"))) {
+                        return seg;
+                    }
+                    return seg.replace(combinedRegex, `<span class="sensational-word" title="Sensationalist phrasing detected">$1</span>`);
+                }).join("");
+            }
         }
     }
 
@@ -1193,26 +1341,17 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
     if (claims.length > 0) {
         let rows = "";
         claims.forEach((c, idx) => {
-            const rawCv = String(c.verdict || "UNVERIFIED").toUpperCase();
-            const safeCv = allowedVerdicts.has(rawCv) ? rawCv : "UNVERIFIED";
+            const safeCv = normalizeVerdict(c.verdict);
             const chipClass = safeCv.toLowerCase();
             const iconClass = icons[safeCv] || "circle-question";
-            const rowConf = (c.confidence !== null && c.confidence !== undefined && Number.isFinite(Number(c.confidence)))
-                ? `${Math.round(Number(c.confidence) * 100)}%`
-                : "N/A";
-            const flag = c.flag || "";
+            const rowConfPct = parseConfidencePct(c.confidence);
+            const rowConf = rowConfPct !== null ? `${rowConfPct}%` : "N/A";
 
-            // Search vs ML breakdown (escaped + 0%-safe)
+            // Search grounding breakdown (escaped + 0%-safe; internal ML & fusion case details hidden)
             const searchStance = escapeHTML(c.search_stance || "—");
             const searchEvidence = escapeHTML(c.search_evidence_level || "—");
-            const searchConf = (c.search_confidence !== null && c.search_confidence !== undefined && Number.isFinite(Number(c.search_confidence)))
-                ? `${Math.round(Number(c.search_confidence) * 100)}%`
-                : "—";
-            const mlLabel = escapeHTML(c.ml_label || "—");
-            const mlConf = (c.ml_confidence !== null && c.ml_confidence !== undefined && Number.isFinite(Number(c.ml_confidence)))
-                ? `${Math.round(Number(c.ml_confidence) * 100)}%`
-                : "—";
-            const fusionCase = c.fusion_case ? escapeHTML(`Case ${c.fusion_case}`) : "";
+            const searchConfPct = parseConfidencePct(c.search_confidence);
+            const searchConf = searchConfPct !== null ? `${searchConfPct}%` : "—";
 
             // Style features & guardrail badges
             const features = c.features || {};
@@ -1223,10 +1362,14 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                 styleBadges += `<span class="style-badge clickbait">🎣 Clickbait Detected</span>`;
             }
             if (c.style_discounted) {
-                styleBadges += `<span class="style-badge discounted" title="Uncorroborated sensational wording discounted by guardrail">🛡️ Style-Discounted</span>`;
+                styleBadges += `<span class="style-badge discounted" title="Uncorroborated sensational wording discounted">🛡️ Style-Discounted</span>`;
             }
-            const aiKnowledgeBadge = c.evidence_origin === "ai_knowledge"
-                ? `<span class="cred-badge ai-knowledge" title="No live web sources retrieved; assessed via AI parametric knowledge"><i class="fa-solid fa-brain" aria-hidden="true"></i> AI Knowledge Only</span>`
+            const noWebSources = c.evidence_origin === "ai_knowledge"
+                || c.evidence_origin === "none"
+                || !Array.isArray(c.sources)
+                || c.sources.length === 0;
+            const aiKnowledgeBadge = noWebSources
+                ? `<span class="cred-badge ai-knowledge" title="No live web sources were retrieved for this claim"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> No Web Sources</span>`
                 : "";
 
             rows += `
@@ -1243,15 +1386,10 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                 <tr class="claim-detail-row">
                     <td colspan="4">
                         <div class="claim-detail">
-                            ${flag ? `<span class="fusion-flag"><i class="fa-solid fa-code-fork" aria-hidden="true"></i> ${escapeHTML(flag)}</span>` : ""}
                             <div class="engine-breakdown">
-                                <span class="engine-tag search" title="DuckDuckGo Grounding Consensus">
+                                <span class="engine-tag search" title="Web Search Grounding">
                                     <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Search: ${searchStance} · ${searchEvidence} · ${searchConf}
                                 </span>
-                                <span class="engine-tag ml" title="Calibrated Dual-Encoder ML (915M)">
-                                    <i class="fa-solid fa-robot" aria-hidden="true"></i> Dual-Encoder ML: ${mlLabel} · ${mlConf}
-                                </span>
-                                ${fusionCase ? `<span class="engine-tag fusion-case">${fusionCase}</span>` : ""}
                                 ${aiKnowledgeBadge}
                             </div>
                             ${styleBadges ? `<div class="style-badges">${styleBadges}</div>` : ""}
@@ -1307,6 +1445,48 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
             }
             return "";
         };
+        const formatSourcePublishedDate = (src) => {
+            if (!src || typeof src !== "object") return "";
+            const directLabel = typeof src.published_label === "string" ? src.published_label.trim() : "";
+            if (directLabel) return directLabel;
+            const rawIso = typeof src.published_at === "string" ? src.published_at.trim() : "";
+            if (!rawIso) return "";
+            try {
+                if (/^\d{4}-\d{2}$/.test(rawIso)) {
+                    const [yr, mo] = rawIso.split("-").map(Number);
+                    return new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
+                        .format(new Date(Date.UTC(yr, mo - 1, 1)));
+                }
+                if (/^\d{4}-\d{2}-\d{2}/.test(rawIso)) {
+                    const [yr, mo, dy] = rawIso.slice(0, 10).split("-").map(Number);
+                    return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
+                        .format(new Date(Date.UTC(yr, mo - 1, dy)));
+                }
+            } catch {
+                return rawIso.slice(0, 10);
+            }
+            return "";
+        };
+        const formatCheckedDate = () => {
+            if (typeof msg.checked_at === "string" && msg.checked_at.trim()) {
+                return msg.checked_at.trim();
+            }
+            const firstClaimChecked = claims.find(c => c && typeof c.checked_at === "string" && c.checked_at.trim());
+            if (firstClaimChecked) return firstClaimChecked.checked_at.trim();
+            const rawTs = (typeof msg.created_at === "string" && msg.created_at.trim())
+                ? msg.created_at.trim()
+                : ((typeof msg.timestamp === "string" && msg.timestamp.trim()) ? msg.timestamp.trim() : "");
+            if (rawTs) {
+                try {
+                    const isoStr = rawTs.includes("T") ? rawTs : rawTs.replace(" ", "T") + "Z";
+                    const parsed = new Date(isoStr);
+                    if (!Number.isNaN(parsed.getTime())) {
+                        return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }).format(parsed);
+                    }
+                } catch { /* ignore invalid date */ }
+            }
+            return "";
+        };
         for (const src of rawSources) {
             if (!src || !src.url) continue;
             const safeSrcUrl = sanitizeHttpUrl(src.url);
@@ -1316,38 +1496,64 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
             const title = src.title || safeSrcUrl;
             let domain = "";
             try { domain = new URL(safeSrcUrl).hostname.replace(/^www\./, ''); } catch { domain = "Evidence"; }
+            if (domain === "news.google.com" && src.publisher) {
+                domain = String(src.publisher).trim();
+            }
             const credPill = formatCredBadge(src.credibility_tier);
+            const pubDateLabel = formatSourcePublishedDate(src);
+            const datePill = pubDateLabel
+                ? `<span class="source-date-badge" title="Source publication date"><i class="fa-regular fa-calendar" aria-hidden="true"></i> ${escapeHTML(pubDateLabel)}</span>`
+                : "";
+            const tooltip = title !== safeSrcUrl ? `${title} — ${safeSrcUrl}` : safeSrcUrl;
 
             items += `
                 <li>
-                    <a href="${escapeHTML(safeSrcUrl)}" target="_blank" rel="noopener noreferrer" class="source-item-card" title="${escapeHTML(safeSrcUrl)}">
-                        <i class="fa-solid fa-earth-americas source-icon" aria-hidden="true"></i>
-                        <span class="source-link-text">${escapeHTML(title)}</span>
-                        ${credPill}
-                        <span class="badge" style="font-size:0.7rem;">${escapeHTML(domain)}</span>
+                    <a href="${escapeHTML(safeSrcUrl)}" target="_blank" rel="noopener noreferrer" class="source-item-card" title="${escapeHTML(tooltip)}">
+                        <span class="source-title-row">
+                            <i class="fa-solid fa-earth-americas source-icon" aria-hidden="true"></i>
+                            <span class="source-link-text">${escapeHTML(title)}</span>
+                        </span>
+                        <span class="source-meta-row">
+                            <span class="badge source-domain-badge">${escapeHTML(domain)}</span>
+                            ${datePill}
+                            ${credPill}
+                        </span>
                     </a>
                 </li>
             `;
             if (count >= 6) break;
         }
         if (items) {
+            const checkedLabel = formatCheckedDate();
+            const checkedPill = checkedLabel
+                ? `<span class="sources-checked-at" title="Live web sources verified date"><i class="fa-regular fa-clock" aria-hidden="true"></i> Checked ${escapeHTML(checkedLabel)}</span>`
+                : "";
             sourcesHtml = `
                 <div class="sources-panel">
-                    <h4><i class="fa-solid fa-compass" aria-hidden="true"></i> Verified Evidence Grounding Sources</h4>
+                    <div class="sources-header">
+                        <h4><i class="fa-solid fa-compass" aria-hidden="true"></i> Verified Evidence Grounding Sources</h4>
+                        ${checkedPill}
+                    </div>
                     <ul class="sources-list">${items}</ul>
                 </div>
             `;
         }
-    } else if (claims.some(c => c.evidence_origin === "ai_knowledge")) {
+    }
+    if (!sourcesHtml && claims.length > 0 && claims.some(c =>
+        c.evidence_origin === "ai_knowledge"
+        || c.evidence_origin === "none"
+        || !Array.isArray(c.sources)
+        || c.sources.length === 0
+    )) {
         sourcesHtml = `
             <div class="ai-knowledge-notice" role="note">
                 <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                <span><strong>No live web sources retrieved:</strong> External search returned zero readable pages for this claim. The search stance reflects AI world-knowledge fallback (capped at WEAK evidence) combined with the local ML ensemble.</span>
+                <span><strong>No live web sources retrieved:</strong> Web search returned zero readable pages for this claim, so this verdict carries lower confidence without direct external source links.</span>
             </div>
         `;
     }
 
-    // Visual Forensic Investigation (Qwen VL / Gemini Vision)
+    // Visual Forensic Investigation
     let forensicHtml = "";
     let rawFa = msg.forensic_analysis || msg.forensic_json || (claims[0] && claims[0].forensic_analysis);
     if (typeof rawFa === "string") {
@@ -1358,9 +1564,8 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
         const allowedForensic = new Set(["LIKELY_FAKE", "LIKELY_REAL", "SUSPICIOUS", "UNVERIFIABLE"]);
         const rawFv = String(fa.verdict || "UNVERIFIABLE").toUpperCase();
         const fVerdict = allowedForensic.has(rawFv) ? rawFv : "UNVERIFIABLE";
-        const fConf = (fa.confidence !== null && fa.confidence !== undefined && Number.isFinite(Number(fa.confidence)))
-            ? `${Math.round(Number(fa.confidence) * 100)}%`
-            : "—";
+        const fConfPct = parseConfidencePct(fa.confidence);
+        const fConf = fConfPct !== null ? `${fConfPct}%` : "—";
         const fBadgeClass = fVerdict.toLowerCase().replace(/_/g, "-");
 
         let flagsHtml = "";
@@ -1453,7 +1658,7 @@ function appendAssistantBubble(msg, targetContainer = messagesWindow) {
                         <button type="button" class="btn-msg-action${agreeActiveClass}" id="btn-agree-${safeMsgId}" data-action="vote-feedback" data-msg-id="${safeMsgId}" data-vote="positive"${voteDisabledAttr}>
                             <i class="fa-regular fa-thumbs-up"></i> Agree
                         </button>
-                        <button type="button" class="btn-msg-action${disagreeActiveClass}" id="btn-disagree-${safeMsgId}" data-action="open-feedback-modal" data-msg-id="${safeMsgId}"${voteDisabledAttr}>
+                        <button type="button" class="btn-msg-action${disagreeActiveClass}" id="btn-disagree-${safeMsgId}" data-action="open-feedback-modal" data-msg-id="${safeMsgId}" data-verdict="${verdict}"${voteDisabledAttr}>
                             <i class="fa-regular fa-thumbs-down"></i> Disagree / Correct
                         </button>
                     ` : ""}
@@ -1475,15 +1680,18 @@ function scrollToBottom() {
 // ── Image Attachment & Drag & Drop Handling ──────────────────────────────────
 async function uploadImageFile(file) {
     if (isProcessing) {
+        if (imageUpload) imageUpload.value = "";
         showToast("Please wait for current analysis to finish before uploading an image", "warning");
         return;
     }
     const allowedMimes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
     if (!file || !allowedMimes.has(file.type)) {
+        if (imageUpload) imageUpload.value = "";
         showToast("Please upload a valid image (PNG, JPG, GIF, WebP)", "warning");
         return;
     }
     if (file.size > 10 * 1024 * 1024) {
+        if (imageUpload) imageUpload.value = "";
         showToast("Image exceeds maximum 10 MB limit", "warning");
         return;
     }
@@ -1569,6 +1777,11 @@ function setupDragAndDrop() {
 
     let dragCounter = 0;
     const hasFiles = (e) => Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+    const resetDropzone = () => {
+        dragCounter = 0;
+        dropzoneOverlay.classList.remove("active");
+    };
+    resetDropzoneOverlay = resetDropzone;
 
     window.addEventListener("dragenter", (e) => {
         if (!hasFiles(e)) return;
@@ -1583,8 +1796,7 @@ function setupDragAndDrop() {
         if (dragCounter <= 0) return;
         dragCounter--;
         if (dragCounter <= 0) {
-            dragCounter = 0;
-            dropzoneOverlay.classList.remove("active");
+            resetDropzone();
         }
     });
 
@@ -1593,11 +1805,13 @@ function setupDragAndDrop() {
         e.preventDefault();
     });
 
+    window.addEventListener("dragend", resetDropzone);
+    window.addEventListener("blur", resetDropzone);
+
     window.addEventListener("drop", async (e) => {
         if (!hasFiles(e)) return;
         e.preventDefault();
-        dragCounter = 0;
-        dropzoneOverlay.classList.remove("active");
+        resetDropzone();
         if (isProcessing) {
             showToast("Wait for current analysis to finish before uploading an image", "warning");
             return;
@@ -1611,20 +1825,63 @@ function setupDragAndDrop() {
 
 
 // ── Multi-Session WebSocket Manager ──────────────────────────────────────────
+function clearStopFallbackTimer(sessionId) {
+    const t = stopFallbackTimers.get(sessionId);
+    if (t) {
+        clearTimeout(t);
+        stopFallbackTimers.delete(sessionId);
+    }
+}
+
+async function reconcileSessionAfterReconnect(sessionId) {
+    if (!sessionId) return;
+    const startEpoch = sessionMutationEpoch.get(sessionId) || 0;
+    try {
+        const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const msgs = data.messages || [];
+        if ((sessionMutationEpoch.get(sessionId) || 0) !== startEpoch) return;
+        const prevCached = sessionMessagesCache.get(sessionId);
+        cacheSessionMessages(sessionId, msgs);
+        if (data.is_active === true) {
+            if (!activeRuns.has(sessionId)) {
+                activeRuns.set(sessionId, {
+                    step: 1,
+                    total: 6,
+                    step_title: "Running verification...",
+                    message: "🔄 Verification in progress...",
+                    stopping: false,
+                });
+                updateSidebarRunningIndicators();
+            }
+            if (sessionId === currentSessionId && !isProcessing) {
+                setProcessing(true);
+                updateProgressUI(activeRuns.get(sessionId));
+            }
+        } else if (data.is_active === false && activeRuns.has(sessionId) && !pendingSubmissions.has(sessionId)) {
+            clearStopFallbackTimer(sessionId);
+            activeRuns.delete(sessionId);
+            updateSidebarRunningIndicators();
+            if (sessionId === currentSessionId) setProcessing(false);
+        }
+        if (sessionId === currentSessionId) {
+            const renderedRows = messagesWindow.querySelectorAll(".message-row").length;
+            const prevLastId = prevCached && prevCached.length > 0 ? prevCached[prevCached.length - 1]?.id : null;
+            const nextLastId = msgs.length > 0 ? msgs[msgs.length - 1]?.id : null;
+            if (msgs.length > 0 && (renderedRows !== msgs.length || prevLastId !== nextLastId || !messagesWindow.dataset.historyLoaded)) {
+                renderChatHistory(msgs, true);
+                loadSessions();
+            }
+        }
+    } catch { /* silent reconnect reconcile */ }
+}
+
 function connectWebSocket(sessionId) {
     if (!sessionId) return;
 
     const existing = sessionSockets.get(sessionId);
     if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
-        if (sessionId === currentSessionId) {
-            if (existing.readyState === WebSocket.OPEN) {
-                modelStatusIndicator.className = "status-indicator online";
-                modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Online`;
-            } else {
-                modelStatusIndicator.className = "status-indicator checking";
-                modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Checking`;
-            }
-        }
         return;
     }
 
@@ -1634,21 +1891,17 @@ function connectWebSocket(sessionId) {
     const host = window.location.host;
     const socket = new WebSocket(`${protocol}//${host}/ws/${encodeURIComponent(sessionId)}`);
     sessionSockets.set(sessionId, socket);
-    if (sessionId === currentSessionId) {
-        modelStatusIndicator.className = "status-indicator checking";
-        modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Checking`;
-    }
 
     socket.onopen = () => {
         if (sessionSockets.get(sessionId) !== socket) return;
         wsReconnectAttempts.delete(sessionId);
         wsLastPong.set(sessionId, Date.now());
         logger(`WebSocket connected for session ${sessionId.slice(0, 8)}`);
-        if (sessionId === currentSessionId) {
-            modelStatusIndicator.className = "status-indicator online";
-            modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Online`;
-        }
         startHeartbeat();
+        if (disconnectedActiveSessions.has(sessionId)) {
+            disconnectedActiveSessions.delete(sessionId);
+            reconcileSessionAfterReconnect(sessionId);
+        }
     };
 
     socket.onmessage = (event) => {
@@ -1682,15 +1935,36 @@ function connectWebSocket(sessionId) {
                 }
                 break;
             }
+            case "title_updated": {
+                const newTitle = typeof msg.title === "string" ? msg.title.trim() : "";
+                if (newTitle) {
+                    sessionTitleMap.set(sessionId, newTitle);
+                    if (isCurrent && currentChatTitle) {
+                        currentChatTitle.textContent = newTitle;
+                    }
+                    const allItems = [...sessionsList.children, ...pinnedSessionsList.children];
+                    allItems.forEach(li => {
+                        if (li.dataset.id === sessionId) {
+                            li.dataset.title = newTitle;
+                            const span = li.querySelector(".session-title-text");
+                            if (span) span.textContent = newTitle;
+                        }
+                    });
+                }
+                break;
+            }
             case "result":
+                clearStopFallbackTimer(sessionId);
                 pendingSubmissions.delete(sessionId);
                 handlePipelineResult(msg.data, sessionId);
                 break;
             case "cancelled":
+                clearStopFallbackTimer(sessionId);
                 pendingSubmissions.delete(sessionId);
                 handlePipelineCancelled(sessionId);
                 break;
             case "error":
+                clearStopFallbackTimer(sessionId);
                 handlePipelineError(msg.message, sessionId);
                 break;
             case "rate_limited": {
@@ -1707,8 +1981,19 @@ function connectWebSocket(sessionId) {
             }
             case "already_running":
                 rollbackPendingSubmission(sessionId);
+                if (!activeRuns.has(sessionId)) {
+                    activeRuns.set(sessionId, {
+                        step: 1,
+                        total: 6,
+                        step_title: "Running verification...",
+                        message: msg.message || "Verification already in progress...",
+                        stopping: false,
+                    });
+                    updateSidebarRunningIndicators();
+                }
                 if (isCurrent) {
                     if (!isProcessing) setProcessing(true);
+                    updateProgressUI(activeRuns.get(sessionId));
                     showToast(msg.message, "warning");
                 }
                 break;
@@ -1722,12 +2007,16 @@ function connectWebSocket(sessionId) {
         if (sessionSockets.get(sessionId) !== socket) return;
         sessionSockets.delete(sessionId);
         wsLastPong.delete(sessionId);
+        clearStopFallbackTimer(sessionId);
         const rolledBack = rollbackPendingSubmission(sessionId);
+        const wasRunning = activeRuns.has(sessionId);
         logger(`WebSocket closed for session ${sessionId.slice(0, 8)} (code=${ev?.code ?? "?"})`);
+        if (wasRunning && !rolledBack) {
+            disconnectedActiveSessions.add(sessionId);
+            sessionMessagesCache.delete(sessionId);
+        }
         if (sessionId === currentSessionId) {
-            modelStatusIndicator.className = "status-indicator offline";
-            modelStatusIndicator.innerHTML = `<i class="fa-solid fa-circle" aria-hidden="true"></i> Offline`;
-            if (activeRuns.has(sessionId)) {
+            if (wasRunning) {
                 activeRuns.delete(sessionId);
                 updateSidebarRunningIndicators();
                 setProcessing(false);
@@ -1769,6 +2058,7 @@ function connectWebSocket(sessionId) {
 
 function closeSessionSocket(sessionId) {
     if (!sessionId) return;
+    clearStopFallbackTimer(sessionId);
     const pendingTimer = wsReconnectTimers.get(sessionId);
     if (pendingTimer) {
         clearTimeout(pendingTimer);
@@ -1876,7 +2166,7 @@ function waitForSocketOpen(sessionId, timeoutMs = 2000) {
 }
 
 async function ensureSocketAndSubmit(text, imagePath, url, clearDraft = true) {
-    if (isSessionRunning(currentSessionId)) {
+    if (isSubmitting || isSessionRunning(currentSessionId)) {
         clearRetrySpinners();
         return;
     }
@@ -1885,40 +2175,45 @@ async function ensureSocketAndSubmit(text, imagePath, url, clearDraft = true) {
         showToast("Please wait for the image upload to finish...", "info");
         return;
     }
-    if (!currentSessionId) {
-        await startNewSession();
+    isSubmitting = true;
+    try {
         if (!currentSessionId) {
-            clearRetrySpinners();
-            showToast("Could not create a session. Please refresh.", "error");
+            await startNewSession();
+            if (!currentSessionId) {
+                clearRetrySpinners();
+                showToast("Could not create a session. Please refresh.", "error");
+                return;
+            }
+        }
+
+        const targetSessionId = currentSessionId;
+        const activeSock = sessionSockets.get(targetSessionId);
+        if (activeSock && activeSock.readyState === WebSocket.OPEN) {
+            submitPipeline(text, imagePath, url, clearDraft);
             return;
         }
-    }
 
-    const targetSessionId = currentSessionId;
-    const activeSock = sessionSockets.get(targetSessionId);
-    if (activeSock && activeSock.readyState === WebSocket.OPEN) {
-        submitPipeline(text, imagePath, url, clearDraft);
-        return;
-    }
-
-    showToast("Reconnecting verification socket...", "warning");
-    connectWebSocket(targetSessionId);
-    const readySock = await waitForSocketOpen(targetSessionId, 2000);
-    if (currentSessionId !== targetSessionId) {
-        clearRetrySpinners();
-        return;
-    }
-    // Give backend a brief tick to re-sync active progress if pipeline was still running on server
-    await new Promise(r => setTimeout(r, 80));
-    if (isSessionRunning(targetSessionId)) {
-        clearRetrySpinners();
-        return;
-    }
-    if (readySock && readySock.readyState === WebSocket.OPEN) {
-        submitPipeline(text, imagePath, url, clearDraft);
-    } else {
-        clearRetrySpinners();
-        showToast("Connection failed. Please retry.", "error");
+        showToast("Reconnecting verification socket...", "warning");
+        connectWebSocket(targetSessionId);
+        const readySock = await waitForSocketOpen(targetSessionId, 2000);
+        if (currentSessionId !== targetSessionId) {
+            clearRetrySpinners();
+            return;
+        }
+        // Give backend a brief tick to re-sync active progress if pipeline was still running on server
+        await new Promise(r => setTimeout(r, 80));
+        if (isSessionRunning(targetSessionId)) {
+            clearRetrySpinners();
+            return;
+        }
+        if (readySock && readySock.readyState === WebSocket.OPEN) {
+            submitPipeline(text, imagePath, url, clearDraft);
+        } else {
+            clearRetrySpinners();
+            showToast("Connection failed. Please retry.", "error");
+        }
+    } finally {
+        isSubmitting = false;
     }
 }
 
@@ -2013,7 +2308,7 @@ function stopPipeline() {
     if (runState) runState.stopping = true;
     if (stopButton) {
         stopButton.disabled = true;
-        stopButton.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Stopping...`;
+        stopButton.innerHTML = `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Stopping...`;
     }
     if (progressMessage) {
         progressMessage.textContent = "Stopping verification...";
@@ -2022,11 +2317,21 @@ function stopPipeline() {
     if (activeSock && activeSock.readyState === WebSocket.OPEN) {
         try {
             activeSock.send(JSON.stringify({ type: "cancel" }));
+            clearStopFallbackTimer(sid);
+            const stallTimer = setTimeout(() => {
+                stopFallbackTimers.delete(sid);
+                if (activeRuns.get(sid)?.stopping) {
+                    reconcileSessionAfterReconnect(sid);
+                }
+            }, 12000);
+            stopFallbackTimers.set(sid, stallTimer);
             return;
         } catch (err) {
             logger("Cancel send failed", err);
         }
     }
+    clearStopFallbackTimer(sid);
+    pendingSubmissions.delete(sid);
     activeRuns.delete(sid);
     updateSidebarRunningIndicators();
     setProcessing(false);
@@ -2037,10 +2342,10 @@ function setProcessing(active) {
     chatInput.disabled = active;
     chatInput.placeholder = active ? "Running verification pipeline... (you can open another chat anytime)" : "Type a claim, paste a news URL, or drag & drop an image...";
     sendButton.disabled = active || isUploadingImage;
-    sendButton.innerHTML = active ? `<i class="fa-solid fa-spinner fa-spin"></i>` : `<i class="fa-solid fa-paper-plane"></i>`;
+    sendButton.innerHTML = active ? `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>` : `<i class="fa-solid fa-paper-plane" aria-hidden="true"></i>`;
     if (stopButton) {
         stopButton.disabled = false;
-        stopButton.innerHTML = `<i class="fa-solid fa-stop"></i> Stop`;
+        stopButton.innerHTML = `<i class="fa-solid fa-stop" aria-hidden="true"></i> Stop`;
     }
     
     const fileUploadButtonLabel = document.querySelector(".btn-file-upload");
@@ -2054,6 +2359,10 @@ function setProcessing(active) {
         fileUploadButtonLabel.setAttribute("aria-disabled", String(active));
     }
 
+    if (messagesWindow) {
+        messagesWindow.classList.toggle("has-progress", Boolean(active));
+    }
+
     if (active) {
         progressStepText.textContent = "Initializing verification...";
         progressPercent.textContent = "Step 1 of 6";
@@ -2061,6 +2370,7 @@ function setProcessing(active) {
         progressBarFill.setAttribute("aria-valuenow", "8");
         progressMessage.textContent = "Starting verification pipeline...";
         progressContainer.style.display = "block";
+        scrollToBottom();
     } else {
         progressContainer.style.display = "none";
         progressBarFill.setAttribute("aria-valuenow", "0");
@@ -2068,30 +2378,62 @@ function setProcessing(active) {
     }
 }
 
+function sanitizeProgressDisplay(step, total, rawTitle, rawMessage) {
+    let title = typeof rawTitle === "string" ? rawTitle.trim() : "";
+    let message = typeof rawMessage === "string" ? rawMessage.trim() : "";
+
+    if (!title) {
+        if (step === 1) {
+            title = "Extracting Core Claims";
+        } else if (step === total) {
+            title = "Generating Verification Summary";
+        } else if (step === total - 1) {
+            title = "Evaluating Combined Evidence";
+        } else if (step === total - 2) {
+            title = "Analyzing Claim Signals";
+        } else {
+            title = `Checking Claim ${step - 1} via Web Search`;
+        }
+    } else if (/Grounding\s+(.+?)\s*\+\s*ML Ensemble/i.test(title)) {
+        title = title.replace(/Grounding\s+(.+?)\s*\+\s*ML Ensemble/i, "Checking $1");
+    } else if (/ML Ensemble|Option A|Dual-Encoder|RoBERTa|XLM/i.test(title)) {
+        title = "Analyzing Claim Signals";
+    } else if (/Cascading|Fusion/i.test(title)) {
+        title = "Evaluating Combined Evidence";
+    } else if (/Multimodal Synthesis/i.test(title)) {
+        title = "Generating Verification Summary";
+    } else if (/Deconstructing Core Claims/i.test(title)) {
+        title = "Extracting Core Claims";
+    } else if (/^Grounded Claim/i.test(title)) {
+        title = title.replace(/^Grounded Claim/i, "Verified Claim");
+    }
+
+    if (!message) {
+        message = "Running verification steps...";
+    } else if (/via live web search\s*&\s*ML ensemble in parallel/i.test(message)) {
+        message = message.replace(/via live web search\s*&\s*ML ensemble in parallel/i, "against live web sources");
+    } else if (/Finalizing calibrated ML ensemble scores/i.test(message)) {
+        message = "🔎 Analyzing claim consistency and signals...";
+    } else if (/Combining search\s*\+\s*ML results/i.test(message)) {
+        message = "⚖️ Weighing gathered evidence per claim...";
+    } else if (/\b(ML|model|ensemble|fusion|case\s+\d)\b/i.test(message)) {
+        message = "🔎 Analyzing claim evidence...";
+    }
+
+    return { title, message };
+}
+
 function updateProgressUI(msg) {
     const step = msg.step || 1;
     const total = msg.total || 6;
     const percent = Math.min((step / total) * 100, 100);
+    const { title, message } = sanitizeProgressDisplay(step, total, msg.step_title, msg.message);
 
-    let title = msg.step_title;
-    if (!title) {
-        if (step === 1) {
-            title = "Deconstructing Core Claims";
-        } else if (step === total) {
-            title = "Generating Multimodal Synthesis";
-        } else if (step === total - 1) {
-            title = "Cascading Fusion Decision Engine";
-        } else if (step === total - 2) {
-            title = "Calibrated Dual-Encoder ML Inference";
-        } else {
-            title = `Grounding Claim ${step - 1} via DuckDuckGo`;
-        }
-    }
     progressStepText.textContent = title;
     progressPercent.textContent = `Step ${step} of ${total}`;
     progressBarFill.style.width = `${percent}%`;
     progressBarFill.setAttribute("aria-valuenow", String(Math.round(percent)));
-    progressMessage.textContent = msg.message || "Running verification steps...";
+    progressMessage.textContent = message;
 }
 
 function handlePipelineResult(data, sessionId = currentSessionId) {
@@ -2108,7 +2450,10 @@ function handlePipelineResult(data, sessionId = currentSessionId) {
     } else {
         closeSessionSocket(sessionId);
         const verdictLabel = (data && data.verdict) ? String(data.verdict).toUpperCase() : "DONE";
-        showToast(`Background investigation finished (${verdictLabel})`, "success");
+        const bgMsg = (verdictLabel === "CHAT" || verdictLabel === "NOT_A_CLAIM")
+            ? "Background reply ready"
+            : `Background investigation finished (${verdictLabel})`;
+        showToast(bgMsg, "success");
     }
 
     const activeQuery = searchInput ? searchInput.value.trim() : "";
@@ -2147,11 +2492,11 @@ function handlePipelineCancelled(sessionId = currentSessionId) {
     row.className = "message-row assistant";
     row.innerHTML = `
         <div class="assistant-avatar" title="FNDS AI Verifier">
-            <i class="fa-solid fa-shield-halved"></i>
+            <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
         </div>
         <div class="assistant-bubble-wrapper">
             <div class="message-bubble bg-cancelled">
-                <div class="message-text" style="color:var(--v-fake);"><i class="fa-solid fa-stop"></i> <em>Investigation stopped by user.</em></div>
+                <div class="message-text" style="color:var(--v-fake);"><i class="fa-solid fa-stop-circle" aria-hidden="true"></i> <em>Investigation stopped by user.</em></div>
             </div>
         </div>
     `;
@@ -2224,7 +2569,7 @@ async function exportResult(messageId) {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+        setTimeout(() => window.URL.revokeObjectURL(url), 5000);
         
         showToast("HTML report downloaded successfully", "success");
     } catch (e) {
@@ -2240,10 +2585,10 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
     const targetSessionId = sessionIdOverride || currentSessionId;
     if (!targetSessionId) {
         showToast("No active session found for feedback", "error");
-        return false;
+        return { ok: false, locked: false };
     }
     const voteKey = String(messageId);
-    if (pendingFeedbackVotes.has(voteKey)) return false;
+    if (pendingFeedbackVotes.has(voteKey)) return { ok: false, locked: false };
     pendingFeedbackVotes.add(voteKey);
 
     const agreeBtn = document.getElementById(`btn-agree-${messageId}`);
@@ -2268,7 +2613,8 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
         try { data = await resp.json(); } catch { /* non-JSON error */ }
         if (resp.status === 409) {
             voteLocked = true;
-            throw new Error(formatApiErrorDetail(data.detail, "Feedback already submitted for this message."));
+            showToast(formatApiErrorDetail(data.detail, "Feedback already submitted for this message."), "info");
+            return { ok: false, locked: true };
         }
         if (!resp.ok) {
             throw new Error(formatApiErrorDetail(data.detail, `Failed to submit feedback (HTTP ${resp.status})`));
@@ -2285,12 +2631,11 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
         }
         sessionMessagesCache.delete(targetSessionId);
 
-        showToast(`Feedback recorded (Score: ${data.genuineness_score})`, "success");
-        updateModelStatus();
-        return true;
+        showToast("Feedback recorded — thank you!", "success");
+        return { ok: true, locked: true };
     } catch (e) {
         showToast(e.message || "Failed to submit feedback", "error");
-        return false;
+        return { ok: false, locked: voteLocked };
     } finally {
         pendingFeedbackVotes.delete(voteKey);
         if (!voteLocked) {
@@ -2300,13 +2645,28 @@ async function voteFeedback(messageId, type, correctedVerdict = null, note = nul
     }
 }
 
-function openFeedbackModal(messageId) {
+function openFeedbackModal(messageId, currentVerdict = "") {
     feedbackForm.reset();
     feedbackMessageId.value = messageId;
     feedbackSessionId.value = currentSessionId;
     feedbackNote.value = "";
-    const firstRadio = feedbackForm.querySelector('input[name="corrected_verdict"]');
-    openModal(feedbackModal, firstRadio);
+    const normalizedCurrent = String(currentVerdict || "").trim().toUpperCase();
+    const radios = Array.from(feedbackForm.querySelectorAll('input[name="corrected_verdict"]'));
+    let focusTarget = null;
+    radios.forEach((radio) => {
+        const val = radio.value.toUpperCase();
+        const isSameAsOriginal = (normalizedCurrent === "REAL" || normalizedCurrent === "FAKE") && val === normalizedCurrent;
+        radio.disabled = isSameAsOriginal;
+        radio.checked = false;
+        if ((normalizedCurrent === "REAL" && val === "FAKE") || (normalizedCurrent === "FAKE" && val === "REAL")) {
+            radio.checked = true;
+            focusTarget = feedbackNote;
+        }
+    });
+    if (!focusTarget) {
+        focusTarget = radios.find(r => !r.disabled) || feedbackNote;
+    }
+    openModal(feedbackModal, focusTarget);
 }
 
 function closeFeedbackModal() {
@@ -2318,69 +2678,23 @@ async function handleFeedbackSubmit(e) {
     const msgId = feedbackMessageId.value;
     const targetSessionId = feedbackSessionId.value || currentSessionId;
     const type = document.getElementById("feedback-type").value;
-    const checkedRadio = feedbackForm.querySelector('input[name="corrected_verdict"]:checked');
+    const checkedRadio = feedbackForm.querySelector('input[name="corrected_verdict"]:checked:not(:disabled)');
     const corrected = checkedRadio ? checkedRadio.value : "";
     if (!corrected) {
         showToast("Please select REAL or FAKE before submitting", "warning");
         return;
     }
     const note = feedbackNote.value.trim();
+    const submitBtn = document.getElementById("feedback-submit-btn") || feedbackForm.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
 
-    const ok = await voteFeedback(msgId, type, corrected, note, targetSessionId);
-    if (ok) {
-        closeFeedbackModal();
-    }
-}
-
-
-// ── Model Retrain Status ─────────────────────────────────────────────────────
-async function updateModelStatus() {
     try {
-        const resp = await fetch("/api/model-status");
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-
-        if (data.model_loaded) {
-            const info = (data.ensemble_info && typeof data.ensemble_info === "object") ? data.ensemble_info : {};
-            const rawParams = info.classifier_params_m ?? info.total_params_millions;
-            const paramsM = Number.isFinite(Number(rawParams))
-                ? `${Math.round(Number(rawParams))}M`
-                : null;
-            const devRaw = typeof info.device === "string" ? info.device.toUpperCase() : "";
-            const precRaw = typeof (info.dtype || info.precision) === "string"
-                ? String(info.dtype || info.precision).toUpperCase()
-                : "";
-            const hwPart = [devRaw, precRaw].filter(Boolean).join(" ");
-            const details = [paramsM, hwPart].filter(Boolean).join(" · ");
-            statusRoberta.textContent = details ? `🟢 ${details}` : "🟢 Loaded";
-            statusRoberta.title = info.ensemble_active
-                ? `Dual-Encoder Ensemble (${details || "Loaded"})`
-                : "Local ML Model Loaded";
-            statusRoberta.className = "badge bg-success";
-        } else {
-            statusRoberta.textContent = "⚠️ Local Model Absent";
-            statusRoberta.title = "Running in search-grounded mode";
-            statusRoberta.className = "badge bg-warning";
+        const res = await voteFeedback(msgId, type, corrected, note, targetSessionId);
+        if (res && (res.ok || res.locked)) {
+            closeFeedbackModal();
         }
-
-        if (data.retrain_in_progress) {
-            statusFeedbackCount.textContent = "🔄 Retraining...";
-            statusFeedbackCount.className = "badge bg-warning";
-        } else if (data.retrain_available) {
-            statusFeedbackCount.textContent = `${data.unused_feedback_count} / ${data.retrain_threshold} · Ready`;
-            statusFeedbackCount.className = "badge bg-success";
-        } else {
-            statusFeedbackCount.textContent = `${data.unused_feedback_count} / ${data.retrain_threshold}`;
-            statusFeedbackCount.className = "badge";
-        }
-        // Note: modelStatusIndicator tracks live WebSocket connectivity (set in socket.onopen/onclose)
-        // so updateModelStatus() only updates the ML telemetry badges without clobbering WS state.
-    } catch (e) {
-        logger("Failed to update model status", e);
-        if (statusRoberta) {
-            statusRoberta.textContent = "⚠️ Status Unavailable";
-            statusRoberta.className = "badge bg-warning";
-        }
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
     }
 }
 
@@ -2426,6 +2740,7 @@ confirmDeleteBtn.addEventListener("click", async () => {
 
         if (wasActive && currentSessionId === idToDelete) {
             currentSessionId = null;
+            currentChatTitle.textContent = "Fact-Checking Canvas";
             messagesWindow.innerHTML = "";
             clearImageAttachment();
             setProcessing(false);

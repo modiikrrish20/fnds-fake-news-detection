@@ -40,7 +40,7 @@ from fastapi import (
     BackgroundTasks,
 )
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
@@ -195,6 +195,32 @@ def _get_client_ip(conn) -> str:
                 return hops[0]
     return peer
 
+
+def _get_effective_scheme(conn) -> str:
+    """Return effective http/https scheme, trusting X-Forwarded-Proto ONLY from _TRUSTED_PROXY_IPS."""
+    raw_scheme = (getattr(getattr(conn, "url", None), "scheme", "") or "http").lower()
+    peer = getattr(getattr(conn, "client", None), "host", None) or "unknown"
+    if peer in _TRUSTED_PROXY_IPS:
+        xfp = (conn.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if xfp in ("http", "https"):
+            return xfp
+    if raw_scheme == "wss":
+        return "https"
+    if raw_scheme == "ws":
+        return "http"
+    return raw_scheme
+
+
+def _format_checked_date_from_iso(iso_ts: str | None) -> str | None:
+    """Format an ISO-8601 DB timestamp into a compact display date (e.g., 'Jan 2, 2027')."""
+    if not iso_ts or not isinstance(iso_ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+    except ValueError:
+        return None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
@@ -290,6 +316,7 @@ class _PipelineState:
         self.pipeline_tasks: dict[str, asyncio.Task] = {}
         self.cancel_events: dict[str, threading.Event] = {}
         self.session_progress: dict[str, dict] = {}
+        self._run_gens: dict[str, int] = {}
         self._ws_sockets: dict[str, dict[str, WebSocket]] = {}
         self._ws_conns: dict[str, set[str]] = {}
         self._ws_ip_conns: dict[str, set[str]] = {}
@@ -351,19 +378,27 @@ class _PipelineState:
             self._prune_stale_rate_keys_locked(now)
             return prior_count
 
-    def try_claim_pipeline(self, session_id: str) -> bool:
-        """Atomically claim active pipeline slot for session_id (prevents create_task TOCTOU)."""
+    def claim_pipeline_token(self, session_id: str) -> int | None:
+        """Atomically claim active pipeline slot and return a unique monotonic run token (or None if busy)."""
         with self._lock:
             if self.active_pipelines.get(session_id, False):
-                return False
+                return None
+            gen = self._run_gens.get(session_id, 0) + 1
+            self._run_gens[session_id] = gen
             self.active_pipelines[session_id] = True
             self.cancel_flags[session_id] = False
             self.last_ping[session_id] = time.time()
-            return True
+            return gen
 
-    def finish_pipeline_terminal(self, session_id: str):
-        """Atomically clear active & progress state when broadcasting a terminal frame."""
+    def try_claim_pipeline(self, session_id: str) -> bool:
+        """Atomically claim active pipeline slot for session_id (prevents create_task TOCTOU)."""
+        return self.claim_pipeline_token(session_id) is not None
+
+    def finish_pipeline_terminal(self, session_id: str, run_token: int | None = None):
+        """Atomically clear active & progress state when broadcasting a terminal frame for the owning run."""
         with self._lock:
+            if run_token is not None and self._run_gens.get(session_id) != run_token:
+                return
             self.session_progress.pop(session_id, None)
             self.active_pipelines.pop(session_id, None)
 
@@ -375,8 +410,10 @@ class _PipelineState:
         with self._lock:
             self.active_pipelines[session_id] = value
 
-    def pop_active(self, session_id: str):
+    def pop_active(self, session_id: str, run_token: int | None = None):
         with self._lock:
+            if run_token is not None and self._run_gens.get(session_id) != run_token:
+                return
             self.active_pipelines.pop(session_id, None)
 
     def get_cancel(self, session_id: str) -> bool:
@@ -391,21 +428,43 @@ class _PipelineState:
         with self._lock:
             self.cancel_flags.pop(session_id, None)
 
-    def register_pipeline_task(self, session_id: str, task: asyncio.Task | None, cancel_event: threading.Event):
+    def register_pipeline_task(
+        self,
+        session_id: str,
+        task: asyncio.Task | None,
+        cancel_event: threading.Event,
+        run_token: int | None = None,
+    ):
         with self._lock:
+            if run_token is not None and self._run_gens.get(session_id) != run_token:
+                return
             if task is not None:
                 self.pipeline_tasks[session_id] = task
             self.cancel_events[session_id] = cancel_event
 
-    def unregister_pipeline_task(self, session_id: str, task: asyncio.Task | None = None):
+    def unregister_pipeline_task(
+        self,
+        session_id: str,
+        task: asyncio.Task | None = None,
+        run_token: int | None = None,
+    ):
         with self._lock:
+            if run_token is not None and self._run_gens.get(session_id) != run_token:
+                return
             if task is None or self.pipeline_tasks.get(session_id) is task:
                 self.pipeline_tasks.pop(session_id, None)
                 self.cancel_events.pop(session_id, None)
 
-    def release_pipeline_if_owner(self, session_id: str, task: asyncio.Task | None) -> bool:
-        """Release pipeline state ONLY if this task still owns the session (prevents stale finally clobber)."""
+    def release_pipeline_if_owner(
+        self,
+        session_id: str,
+        task: asyncio.Task | None,
+        run_token: int | None = None,
+    ) -> bool:
+        """Release pipeline state ONLY if this run/task still owns the session (prevents stale finally clobber)."""
         with self._lock:
+            if run_token is not None and self._run_gens.get(session_id) != run_token:
+                return False
             owner = self.pipeline_tasks.get(session_id)
             if owner is not None and task is not None and owner is not task:
                 return False
@@ -417,12 +476,12 @@ class _PipelineState:
             return True
 
     def cancel_session_pipeline(self, session_id: str) -> bool:
-        """Mark session cancelled and immediately interrupt any running asyncio pipeline task."""
+        """Mark session cancelled and immediately interrupt any running asyncio pipeline task (keeping task ownership intact)."""
         with self._lock:
             already = self.cancel_flags.get(session_id, False)
             self.cancel_flags[session_id] = True
             ev = self.cancel_events.get(session_id)
-            task = self.pipeline_tasks.pop(session_id, None)
+            task = self.pipeline_tasks.get(session_id)
         if ev is not None:
             ev.set()
         if task is not None and not task.done():
@@ -716,7 +775,7 @@ app.add_middleware(
 def _build_app_csp(request: Request) -> str:
     """Build per-request CSP narrowing connect-src to same-origin (no wildcard ws:/wss:)."""
     host = (request.headers.get("host") or "").strip()
-    ws_scheme = "wss" if request.url.scheme == "https" else "ws"
+    ws_scheme = "wss" if _get_effective_scheme(request) == "https" else "ws"
     # Validate host contains only safe RFC 3986 host[:port] characters before interpolating into header
     if host and re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host):
         connect_src = f"'self' {ws_scheme}://{host}"
@@ -752,7 +811,7 @@ def _apply_security_headers(request: Request, response) -> None:
     else:
         response.headers.setdefault("Content-Security-Policy", _build_app_csp(request))
 
-    if request.url.scheme == "https":
+    if _get_effective_scheme(request) == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
     if request.url.path.startswith("/static"):
@@ -780,7 +839,7 @@ async def add_security_and_cache_headers(request: Request, call_next):
                 resp = JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
                 _apply_security_headers(request, resp)
                 return resp
-        if origin and not _is_origin_allowed(origin, host_header, request.url.scheme):
+        if origin and not _is_origin_allowed(origin, host_header, _get_effective_scheme(request)):
             resp = JSONResponse(status_code=403, content={"detail": "Disallowed request origin."})
             _apply_security_headers(request, resp)
             return resp
@@ -928,10 +987,14 @@ async def healthz():
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_index():
-    """Serve the main SPA page."""
+    """Serve the main SPA page (no-cache so browsers always pick up versioned static assets)."""
     index_path = os.path.join(FRONTEND_DIR, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path, media_type="text/html")
+        return FileResponse(
+            index_path,
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache"},
+        )
     return HTMLResponse(
         "<h1>Frontend not found</h1>"
         "<p>Create <code>frontend/index.html</code> to get started.</p>",
@@ -939,11 +1002,22 @@ async def serve_index():
     )
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def serve_favicon():
+    """Serve the SVG shield icon cleanly to avoid /favicon.ico 404 console noise."""
+    icon_path = os.path.join(FRONTEND_DIR, "favicon.svg")
+    if os.path.exists(icon_path):
+        return FileResponse(icon_path, media_type="image/svg+xml")
+    return Response(status_code=204)
+
+
 # ── Session Endpoints ────────────────────────────────────────────────────────
 
 @app.get("/api/sessions")
-async def list_sessions():
+async def list_sessions(request: Request):
     """List all sessions ordered by most recently updated."""
+    if not check_ip_rate_limit(_get_client_ip(request), "sessions_list", REST_READ_RPM):
+        raise HTTPException(status_code=429, detail="Too many requests. Please slow down.")
     sessions = await asyncio.to_thread(database.get_all_sessions)
     for s in sessions:
         s["is_active"] = _state.is_active(s["id"])
@@ -976,8 +1050,10 @@ async def create_session(request: Request):
 
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_session(session_id: str):
+async def delete_session(request: Request, session_id: str):
     """Delete a session, cancel any active pipeline, close open sockets, and clean up state."""
+    if not check_ip_rate_limit(_get_client_ip(request), "sessions_delete", REST_SESSIONS_RPM):
+        raise HTTPException(status_code=429, detail="Too many delete requests. Please slow down.")
     session = await asyncio.to_thread(database.get_session, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -998,24 +1074,44 @@ async def delete_session(session_id: str):
 # ── Message Endpoints ────────────────────────────────────────────────────────
 
 @app.get("/api/sessions/{session_id}/messages")
-async def get_messages(session_id: str):
+async def get_messages(request: Request, session_id: str):
     """Get all messages for a session, ordered chronologically."""
+    if not check_ip_rate_limit(_get_client_ip(request), "messages_read", REST_READ_RPM):
+        raise HTTPException(status_code=429, detail="Too many message requests. Please slow down.")
     session = await asyncio.to_thread(database.get_session, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
     messages = await asyncio.to_thread(database.get_session_messages, session_id)
     feedback_map = await asyncio.to_thread(database.get_session_feedback_map, session_id)
-    # Parse JSON fields for the response and attach persisted user feedback state
+    # Parse JSON fields defensively, attach checked_at freshness date, and attach persisted feedback state
     for msg in messages:
-        for field in ("claims_json", "sources_json", "highlights_json", "forensic_json"):
-            if msg.get(field):
+        for field in ("claims_json", "sources_json", "highlights_json"):
+            raw_val = msg.get(field)
+            if raw_val:
                 try:
-                    msg[field] = json.loads(msg[field])
+                    parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                    msg[field] = parsed if isinstance(parsed, list) else []
                 except (json.JSONDecodeError, TypeError):
-                    pass
-        if msg.get("forensic_json") and not msg.get("forensic_analysis"):
+                    msg[field] = []
+        raw_fa = msg.get("forensic_json")
+        if raw_fa:
+            try:
+                parsed_fa = json.loads(raw_fa) if isinstance(raw_fa, str) else raw_fa
+                msg["forensic_json"] = parsed_fa if isinstance(parsed_fa, dict) else None
+            except (json.JSONDecodeError, TypeError):
+                msg["forensic_json"] = None
+        if isinstance(msg.get("forensic_json"), dict) and not msg.get("forensic_analysis"):
             msg["forensic_analysis"] = msg["forensic_json"]
+        if (
+            msg.get("role") == "assistant"
+            and not msg.get("cancelled")
+            and str(msg.get("verdict") or "").upper() not in ("", "CHAT", "NOT_A_CLAIM")
+            and not msg.get("checked_at")
+        ):
+            checked_lbl = _format_checked_date_from_iso(msg.get("timestamp"))
+            if checked_lbl:
+                msg["checked_at"] = checked_lbl
         if msg.get("id") in feedback_map:
             msg["user_feedback"] = feedback_map[msg["id"]]
     return {"messages": messages, "is_active": is_pipeline_active(session_id)}
@@ -1270,6 +1366,8 @@ async def submit_feedback(
         raise HTTPException(status_code=400, detail="Feedback can only be submitted on completed assistant verdicts")
 
     orig_verdict_upper = str(message.get("verdict") or "").strip().upper()
+    if orig_verdict_upper in ("CHAT", "NOT_A_CLAIM"):
+        raise HTTPException(status_code=400, detail="Feedback can only be submitted on fact-check verdicts")
     if (
         feedback_type == "positive"
         and corrected_verdict
@@ -1359,7 +1457,11 @@ async def submit_feedback(
         f"(genuineness: {genuineness:.2f})"
     )
 
-    unused_count = await asyncio.to_thread(database.get_qualifying_unused_feedback_count, RETRAIN_MIN_GENUINENESS)
+    unused_count = await asyncio.to_thread(
+        database.get_qualifying_unused_feedback_count,
+        RETRAIN_MIN_GENUINENESS,
+        max(200, RETRAIN_THRESHOLD),
+    )
 
     # Trigger background retraining ONLY when explicitly enabled (anti-poisoning default: off)
     cooldown_ok = (time.time() - _last_auto_retrain_fail_ts) >= _AUTO_RETRAIN_FAIL_COOLDOWN_S
@@ -1391,6 +1493,8 @@ async def export_result(request: Request, message_id: int):
 
     if message["role"] != "assistant" or message.get("cancelled"):
         raise HTTPException(status_code=400, detail="Can only export assistant verdict messages")
+    if str(message.get("verdict") or "").strip().upper() in ("CHAT", "NOT_A_CLAIM"):
+        raise HTTPException(status_code=400, detail="Cannot export conversational or non-claim replies")
 
     # Parse JSON fields defensively (guard against malformed non-list/non-dict payloads)
     claims = []
@@ -1437,9 +1541,16 @@ async def export_result(request: Request, message_id: int):
     }
     color, icon = verdict_colors.get(verdict, ("#6b7280", "⚪"))
     confidence = message.get("confidence")
-    confidence_pct = f"{float(confidence) * 100:.0f}%" if confidence is not None else "N/A"
+    confidence_pct = "N/A"
+    if confidence is not None:
+        try:
+            conf_num = float(confidence)
+            if math.isfinite(conf_num):
+                confidence_pct = f"{max(0.0, min(1.0, conf_num)) * 100:.0f}%"
+        except (TypeError, ValueError):
+            confidence_pct = "N/A"
 
-    # Build per-claim HTML rows
+    # Build per-claim HTML rows (hiding internal ML/fusion-case telemetry to match the UI contract)
     claims_html = ""
     if claims:
         claims_rows = ""
@@ -1450,22 +1561,17 @@ async def export_result(request: Request, message_id: int):
             c_verdict_escaped = _escape_html(c_verdict)
             c_color, c_icon = verdict_colors.get(c_verdict, ("#6b7280", "⚪"))
             try:
-                c_conf = float(c.get("confidence")) if c.get("confidence") is not None else 0.0
+                raw_c_conf = float(c.get("confidence")) if c.get("confidence") is not None else 0.0
+                c_conf = max(0.0, min(1.0, raw_c_conf)) if math.isfinite(raw_c_conf) else 0.0
             except (TypeError, ValueError):
                 c_conf = 0.0
-            c_flag = _escape_html(str(c.get("flag") or ""))
             c_search_stance = _escape_html(str(c.get("search_stance") or "—"))
             c_search_evidence = _escape_html(str(c.get("search_evidence_level") or "—"))
             try:
-                c_search_conf = f'{float(c.get("search_confidence")) * 100:.0f}%' if c.get("search_confidence") is not None else "—"
+                raw_sc = float(c.get("search_confidence")) if c.get("search_confidence") is not None else None
+                c_search_conf = f"{max(0.0, min(1.0, raw_sc)) * 100:.0f}%" if (raw_sc is not None and math.isfinite(raw_sc)) else "—"
             except (TypeError, ValueError):
                 c_search_conf = "—"
-            c_ml_label = _escape_html(str(c.get("ml_label") or "—"))
-            try:
-                c_ml_conf = f'{float(c.get("ml_confidence")) * 100:.0f}%' if c.get("ml_confidence") is not None else "—"
-            except (TypeError, ValueError):
-                c_ml_conf = "—"
-            c_fusion_case = _escape_html(f'Case {c.get("fusion_case")}') if c.get("fusion_case") else ""
 
             # Style badges
             features = c.get("features") if isinstance(c.get("features"), dict) else {}
@@ -1487,19 +1593,14 @@ async def export_result(request: Request, message_id: int):
                         {c_icon} {c_verdict_escaped}
                     </span>
                 </td>
-                <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:center;">{float(c_conf) * 100:.0f}%</td>
+                <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:center;">{c_conf * 100:.0f}%</td>
             </tr>
             <tr>
                 <td colspan="4" style="padding:4px 8px 10px;border-bottom:1px solid #e5e7eb;background:#f9fafb;">
                     <div style="font-size:0.8em;color:#6b7280;">
-                        <div style="margin-bottom:3px;">{c_flag}</div>
                         <span style="background:#dbeafe;color:#2563eb;padding:1px 6px;border-radius:4px;font-size:0.85em;font-weight:600;">
-                            🔍 {c_search_stance} · {c_search_evidence} · {c_search_conf}
+                            🔍 Search: {c_search_stance} · {c_search_evidence} · {c_search_conf}
                         </span>
-                        <span style="background:#ede9fe;color:#7c3aed;padding:1px 6px;border-radius:4px;font-size:0.85em;font-weight:600;margin-left:4px;">
-                            🤖 {c_ml_label} · {c_ml_conf}
-                        </span>
-                        {f'<span style="background:#f3f4f6;color:#6b7280;padding:1px 6px;border-radius:4px;font-size:0.85em;margin-left:4px;">{c_fusion_case}</span>' if c_fusion_case else ''}
                         {f'<div style="margin-top:4px;">{style_badges}</div>' if style_badges else ''}
                     </div>
                 </td>
@@ -1528,14 +1629,16 @@ async def export_result(request: Request, message_id: int):
             title = _escape_html(str(s.get("title") or s.get("url") or "Source"))
             raw_url = str(s.get("url") or "").strip()
             parsed_u = urlparse(raw_url)
+            pub_lbl = _escape_html(str(s.get("published_label") or s.get("published_at") or "").strip())
+            date_suffix = f' <span style="color:#6b7280;font-size:12px;">({pub_lbl})</span>' if pub_lbl else ""
             if parsed_u.scheme.lower() in ("http", "https") and bool(parsed_u.netloc):
                 source_links += (
                     f'<li style="margin-bottom:6px;"><a href="{_escape_html(raw_url)}" '
                     f'target="_blank" rel="noopener noreferrer" '
-                    f'style="color:#2563eb;text-decoration:underline;">{title}</a></li>'
+                    f'style="color:#2563eb;text-decoration:underline;">{title}</a>{date_suffix}</li>'
                 )
             else:
-                source_links += f'<li style="margin-bottom:6px;color:#374151;">{title}</li>'
+                source_links += f'<li style="margin-bottom:6px;color:#374151;">{title}{date_suffix}</li>'
         if source_links:
             sources_html = f"""
         <h3 style="margin-top:24px;color:#374151;">Sources</h3>
@@ -1664,7 +1767,11 @@ async def model_status(request: Request):
     """
     if not check_ip_rate_limit(_get_client_ip(request), "model_status", REST_READ_RPM):
         raise HTTPException(status_code=429, detail="Too many status requests. Please slow down.")
-    unused_count = await asyncio.to_thread(database.get_qualifying_unused_feedback_count, RETRAIN_MIN_GENUINENESS)
+    unused_count = await asyncio.to_thread(
+        database.get_qualifying_unused_feedback_count,
+        RETRAIN_MIN_GENUINENESS,
+        max(200, RETRAIN_THRESHOLD),
+    )
 
     # Offload get_model_info() off the asyncio event loop so model reload locks never freeze /healthz or WS
     model_loaded = ml_engine.is_model_loaded()
@@ -1715,6 +1822,7 @@ async def trigger_retrain(request: Request):
             actual_qualifying = await asyncio.to_thread(
                 database.get_qualifying_unused_feedback_count,
                 RETRAIN_MIN_GENUINENESS,
+                max(200, RETRAIN_THRESHOLD),
             )
             raise HTTPException(
                 status_code=400,
@@ -1772,13 +1880,18 @@ async def _safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
         return False
 
 
-async def _broadcast_session(session_id: str, payload: dict, fallback_ws: WebSocket | None = None) -> None:
+async def _broadcast_session(
+    session_id: str,
+    payload: dict,
+    fallback_ws: WebSocket | None = None,
+    run_token: int | None = None,
+) -> None:
     """Send pipeline event to all live WebSockets for session_id and atomically sync state."""
     msg_type = payload.get("type")
     if msg_type == "progress":
         _state.set_progress(session_id, payload)
     elif msg_type in ("result", "cancelled", "error"):
-        _state.finish_pipeline_terminal(session_id)
+        _state.finish_pipeline_terminal(session_id, run_token=run_token)
 
     sockets = _state.get_sockets(session_id)
     if not sockets and fallback_ws is not None:
@@ -1819,7 +1932,115 @@ def _extract_embedded_url(text: str) -> str | None:
     return candidate or None
 
 
-async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, *, preclaimed: bool = False):
+_TIME_SENSITIVE_QUERY_RE = re.compile(
+    r"(?:\b("
+    r"today|yesterday|tonight|tomorrow|last\s+week|this\s+week|next\s+week|"
+    r"last\s+month|this\s+month|this\s+year|recently|just\s+now|just\s+released|"
+    r"just\s+launched|latest|newest|currently|right\s+now|now|breaking|ongoing|going\s+on|"
+    r"upcoming|live|update|released?|launched?|announced?|new\s+release|drop|dropped|"
+    r"available|on\s+sale|out\s+now|is\s+out|came\s+out|yet|"
+    r"iphone|galaxy|gpt|ios|gta|ps6|"
+    r"banned?|approved|passed|signed|recalled?|bankrupt|acquired|merged|fired|resigned|"
+    r"elections?|elected|sworn\s+in|arrested|convicted|died|dead|killed|still\s+alive|"
+    r"war|conflict|ceasefire|strike|tariffs?|sanctions|earthquake|flood|cyclone|outbreak|"
+    r"winner|won|win|beat|defeated|champion|match|score|finals?|world\s+cup|ipl|olympics|fifa|"
+    r"premier\s+league|nba|nfl|ucl|cricket|wimbledon|f1|"
+    r"price|rate|inflation|gdp|stock|bitcoin|crypto|gold|oil|tax|budget|repo\s+rate|"
+    r"ruling|supreme\s+court|president|prime\s+minister|chief\s+minister|pm|cm|governor|"
+    r"minister|mayor|pope|chancellor|chairman|ceo|captain|coach|richest|billionaire|"
+    r"ranking|box\s+office|trailer|season|series|model|version|"
+    r"abhi|aaj|kal|haal\s+hi|taza|naya|nayi|chal\s+raha|chal\s+rahi|"
+    r"202[4-9]|203\d"
+    r")\b|(?:आज|अभी|कल|ताज़ा|ताजा|नया|नई))",
+    re.IGNORECASE,
+)
+
+
+def _is_time_sensitive_query(text: str) -> bool:
+    """Return True for breaking/current-event/recent-release queries that should bypass extraction cache."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_TIME_SENSITIVE_QUERY_RE.search(text))
+
+
+def _build_recent_history(session_id: str, max_messages: int = 6) -> list[dict]:
+    """Load recent non-cancelled messages from a session for context-aware follow-ups."""
+    try:
+        rows = database.get_session_messages(session_id, limit=max_messages * 3)
+    except Exception:
+        return []
+    history: list[dict] = []
+    for row in rows:
+        if row.get("cancelled"):
+            # Drop the immediately preceding orphaned user prompt whose analysis was cancelled
+            if history and history[-1].get("role") == "user":
+                history.pop()
+            continue
+        role = str(row.get("role") or "").lower()
+        if role == "user":
+            u_text = str(row.get("content_text") or row.get("url") or "").strip()
+            if u_text:
+                history.append({"role": "user", "text": u_text[:240]})
+        elif role == "assistant":
+            claims_out: list[str] = []
+            raw_claims = row.get("claims_json")
+            if raw_claims:
+                try:
+                    parsed_c = json.loads(raw_claims) if isinstance(raw_claims, str) else raw_claims
+                    if isinstance(parsed_c, list):
+                        for item in parsed_c[:4]:
+                            if isinstance(item, dict) and item.get("claim"):
+                                claims_out.append(str(item["claim"]).strip()[:140])
+                except (ValueError, TypeError):
+                    pass
+            sources_out: list[str] = []
+            raw_sources = row.get("sources_json")
+            if raw_sources:
+                try:
+                    parsed_s = json.loads(raw_sources) if isinstance(raw_sources, str) else raw_sources
+                    if isinstance(parsed_s, list):
+                        seen_s: set[str] = set()
+                        for src in parsed_s[:5]:
+                            if not isinstance(src, dict):
+                                continue
+                            label = str(src.get("title") or "").strip()
+                            if not label and src.get("url"):
+                                try:
+                                    label = (urlparse(str(src["url"])).hostname or "").replace("www.", "")
+                                except Exception:
+                                    label = ""
+                            if label and label not in seen_s:
+                                seen_s.add(label)
+                                sources_out.append(label[:70])
+                except (ValueError, TypeError):
+                    pass
+            history.append({
+                "role": "assistant",
+                "verdict": row.get("verdict"),
+                "confidence": row.get("confidence"),
+                "conclusion": str(row.get("conclusion") or "").strip()[:320],
+                "claims": claims_out,
+                "sources": sources_out,
+            })
+    return history[-max_messages:]
+
+
+_GENERIC_SESSION_TITLES = frozenset({
+    "new chat",
+    "greeting",
+    "about fnds assistant",
+    "conversation",
+})
+
+
+async def run_pipeline(
+    session_id: str,
+    input_data: dict,
+    websocket: WebSocket,
+    *,
+    preclaimed: bool = False,
+    run_token: int | None = None,
+):
     """
     Execute the full analysis pipeline with real-time progress updates.
 
@@ -1833,7 +2054,8 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
     Supports cancellation at every step boundary.
     """
     if not preclaimed:
-        if not _state.try_claim_pipeline(session_id):
+        run_token = _state.claim_pipeline_token(session_id)
+        if run_token is None:
             await _safe_ws_send(websocket, {
                 "type": "already_running",
                 "message": "An analysis is already running for this session. Please wait.",
@@ -1841,7 +2063,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             return
 
     if not check_rate_limit(session_id):
-        _state.pop_active(session_id)
+        _state.pop_active(session_id, run_token=run_token)
         await _safe_ws_send(websocket, {
             "type": "rate_limited",
             "message": f"Slow down! Max {MAX_REQUESTS_PER_MINUTE} analyses per minute.",
@@ -1850,7 +2072,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
 
     run_cancel_event = threading.Event()
     current_task = asyncio.current_task()
-    _state.register_pipeline_task(session_id, current_task, run_cancel_event)
+    _state.register_pipeline_task(session_id, current_task, run_cancel_event, run_token=run_token)
     watchdog_task = asyncio.create_task(heartbeat_watchdog(session_id))
     ml_task: asyncio.Task | None = None
     cancel_handled = False
@@ -1865,7 +2087,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
         # Early cancel guard: closes the first-tick window between task claim and registration
         if _is_cancelled():
             cancel_handled = True
-            await _handle_cancel(session_id, websocket)
+            await _handle_cancel(session_id, websocket, run_token=run_token)
             return
         raw_text = input_data.get("text")
         raw_image_path = input_data.get("image_path")
@@ -1873,13 +2095,13 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
 
         # Strict type checks prevent AttributeError/TypeError on malformed JSON payloads
         if raw_text is not None and not isinstance(raw_text, str):
-            await _safe_ws_send(websocket, {"type": "error", "message": "Invalid text input type."})
+            await _broadcast_session(session_id, {"type": "error", "message": "Invalid text input type."}, fallback_ws=websocket, run_token=run_token)
             return
         if raw_image_path is not None and not isinstance(raw_image_path, str):
-            await _safe_ws_send(websocket, {"type": "error", "message": "Invalid image_path type."})
+            await _broadcast_session(session_id, {"type": "error", "message": "Invalid image_path type."}, fallback_ws=websocket, run_token=run_token)
             return
         if raw_url is not None and not isinstance(raw_url, str):
-            await _safe_ws_send(websocket, {"type": "error", "message": "Invalid url type."})
+            await _broadcast_session(session_id, {"type": "error", "message": "Invalid url type."}, fallback_ws=websocket, run_token=run_token)
             return
 
         # Validate image_path strictly inside UPLOAD_DIR (blocks arbitrary file read / exfiltration)
@@ -1888,7 +2110,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             try:
                 image_path = _validate_upload_image_path(raw_image_path)
             except ValueError as e:
-                await _safe_ws_send(websocket, {"type": "error", "message": str(e)})
+                await _broadcast_session(session_id, {"type": "error", "message": str(e)}, fallback_ws=websocket, run_token=run_token)
                 return
 
         url = raw_url.strip() if (raw_url and raw_url.strip()) else None
@@ -1906,7 +2128,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             elif not image_path and not url:
                 raise ValueError("Input text cannot be empty.")
         except ValueError as e:
-            await _safe_ws_send(websocket, {"type": "error", "message": str(e)})
+            await _broadcast_session(session_id, {"type": "error", "message": str(e)}, fallback_ws=websocket, run_token=run_token)
             return
 
         # Pre-validate explicit/detected URL against SSRF before persisting or fetching
@@ -1925,10 +2147,18 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             except ValueError as ssrf_err:
                 logger.warning(f"🚫 SSRF guard rejected pipeline URL {sanitizer.redact_secrets(target_url)!r}: {ssrf_err}")
                 if url or (input_type == "url" and not image_path):
-                    await _safe_ws_send(websocket, {"type": "error", "message": "Invalid or disallowed URL. Only public http(s) URLs are allowed."})
+                    await _broadcast_session(
+                        session_id,
+                        {"type": "error", "message": "Invalid or disallowed URL. Only public http(s) URLs are allowed."},
+                        fallback_ws=websocket,
+                        run_token=run_token,
+                    )
                     return
                 # Embedded unsafe URL inside normal text: ignore the URL and analyze the text only
                 target_url = None
+
+        # Capture recent session history BEFORE saving the new user message (for follow-ups like "are you sure?")
+        recent_history = await asyncio.to_thread(_build_recent_history, session_id)
 
         # Save user message to database (guard against concurrent session deletion)
         try:
@@ -1953,7 +2183,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             "total": total_steps,
             "step_title": "Extracting Claims & Visual OCR" if image_path else "Deconstructing Core Claims",
             "message": "📝 Extracting claims...",
-        }, fallback_ws=websocket)
+        }, fallback_ws=websocket, run_token=run_token)
 
         if target_url and not image_path:
             await _broadcast_session(session_id, {
@@ -1962,7 +2192,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 "total": total_steps,
                 "step_title": "Fetching Article Content",
                 "message": "🌐 Fetching URL content...",
-            }, fallback_ws=websocket)
+            }, fallback_ws=websocket, run_token=run_token)
             active_browser = await _get_browser()
             scraped_text = await retriever.extract_article_text(target_url, active_browser)
             if scraped_text:
@@ -1977,7 +2207,22 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 extraction = await extractor.extract_claims(text=text or target_url, image_path=image_path)
         else:
             cached_result = None
-            if text and not image_path and not target_url:
+            is_instant_chat = bool(
+                text and not image_path and not target_url and extractor._detect_instant_chat_intent(text, recent_history)
+            )
+            is_followup_chat = bool(
+                text and not image_path and not target_url and extractor._detect_followup_chat_intent(text, recent_history)
+            )
+            is_time_sensitive = bool(text and _is_time_sensitive_query(text))
+            if (
+                text
+                and not image_path
+                and not target_url
+                and not recent_history
+                and not is_instant_chat
+                and not is_followup_chat
+                and not is_time_sensitive
+            ):
                 cached_result = await asyncio.to_thread(cache.get_cached, text)
 
             if cached_result:
@@ -1994,19 +2239,121 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                 extraction = await extractor.extract_claims(
                     text=effective_text,
                     image_path=image_path,
+                    conversation_history=recent_history if not image_path else None,
                 )
-                if text and not image_path and not target_url and extraction.get("claims") and not extraction.get("is_fallback"):
+                if (
+                    text
+                    and not image_path
+                    and not target_url
+                    and not recent_history
+                    and not is_time_sensitive
+                    and extraction.get("claims")
+                    and not extraction.get("is_fallback")
+                ):
                     await asyncio.to_thread(cache.set_cached, text, extraction)
 
         if extraction.get("title"):
-            await asyncio.to_thread(database.update_session_title, session_id, extraction["title"])
+            new_title = str(extraction["title"]).strip()[:160]
+            ext_intent = str(extraction.get("intent") or "fact_check").strip().lower()
+            cur_session = await asyncio.to_thread(database.get_session, session_id)
+            cur_title = str((cur_session or {}).get("title") or "").strip()
+            cur_is_default = cur_title.lower() in _GENERIC_SESSION_TITLES or not cur_title
+            # Only set/replace title if session still has a default/generic title (or upgrade generic chat title on first fact-check)
+            should_update_title = bool(new_title) and (
+                cur_title.lower() == "new chat"
+                or (cur_is_default and ext_intent == "fact_check")
+            )
+            if should_update_title and new_title != cur_title:
+                await asyncio.to_thread(database.update_session_title, session_id, new_title)
+                await _broadcast_session(session_id, {
+                    "type": "title_updated",
+                    "session_id": session_id,
+                    "title": new_title,
+                }, fallback_ws=websocket, run_token=run_token)
 
         if _is_cancelled():
             cancel_handled = True
-            await _handle_cancel(session_id, websocket)
+            await _handle_cancel(session_id, websocket, run_token=run_token)
             return
 
         claims = extraction.get("claims") or []
+        extraction_intent = str(extraction.get("intent") or "fact_check").strip().lower()
+
+        # ── Fast-Path: Conversational ("chat"), Non-Verifiable Opinion ("non_claim"), or 0-claim extraction ──
+        # Skips Web Search, ML Classifier, and Fusion so non-factual inputs never run a 0-claim UNVERIFIED (0%) pipeline.
+        if (
+            (extraction_intent in ("chat", "non_claim") and not claims and not image_path)
+            or not claims
+        ):
+            effective_intent = extraction_intent if extraction_intent in ("chat", "non_claim") else "non_claim"
+            chat_reply = extraction.get("chat_reply")
+            if not isinstance(chat_reply, str) or not chat_reply.strip():
+                chat_reply = await extractor.generate_chat_reply(
+                    text or target_url or "",
+                    intent=effective_intent,
+                    language=str(extraction.get("language") or "en"),
+                    conversation_history=recent_history,
+                )
+
+            if _is_cancelled():
+                cancel_handled = True
+                await _handle_cancel(session_id, websocket, run_token=run_token)
+                return
+
+            final_verdict = "CHAT" if effective_intent == "chat" else "NOT_A_CLAIM"
+            result_data = {
+                "intent": effective_intent,
+                "verdict": final_verdict,
+                "confidence": None,
+                "conclusion": chat_reply,
+                "claims": [],
+                "sources": [],
+                "highlights": [],
+                "search_stance": None,
+                "search_confidence": None,
+                "search_evidence_level": None,
+                "ml_label": None,
+                "ml_confidence": None,
+                "forensic_analysis": None,
+            }
+
+            if not await asyncio.to_thread(database.get_session, session_id):
+                logger.warning(f"Session {session_id} was deleted during pipeline execution; skipping message save.")
+                return
+
+            try:
+                msg_id = await asyncio.to_thread(
+                    database.add_message,
+                    session_id=session_id,
+                    role="assistant",
+                    content_text=text,
+                    image_path=None,
+                    url=target_url if (url or input_type == "url") else None,
+                    claims_json="[]",
+                    verdict=final_verdict,
+                    confidence=None,
+                    conclusion=chat_reply,
+                    sources_json="[]",
+                    highlights_json="[]",
+                    forensic_json=None,
+                )
+            except sqlite3.IntegrityError:
+                logger.warning(f"Session {session_id} was deleted during result save; skipping broadcast.")
+                return
+
+            result_data["id"] = msg_id
+            result_data["message_id"] = msg_id
+
+            await _broadcast_session(session_id, {
+                "type": "result",
+                "data": result_data,
+            }, fallback_ws=websocket, run_token=run_token)
+
+            logger.info(
+                f"💬 Conversational fast-path complete for session {session_id[:8]}... → {final_verdict}"
+            )
+            return
+
         num_claims = len(claims)
         total_steps = 1 + num_claims + 3
 
@@ -2067,11 +2414,13 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
                     "claim": c_obj["claim"],
                     "stance": "INCONCLUSIVE",
                     "evidence_level": "NONE",
+                    "evidence_origin": "none",
                     "sources": [],
                     "source_count": 0,
                     "supports_count": 0,
                     "contradicts_count": 0,
                     "conclusion": "Web retrieval failed for this claim.",
+                    "checked_at": retriever._current_short_date_str(),
                 })
             else:
                 search_results.append(s_res)
@@ -2079,7 +2428,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
         if _is_cancelled():
             ml_task.cancel()
             cancel_handled = True
-            await _handle_cancel(session_id, websocket)
+            await _handle_cancel(session_id, websocket, run_token=run_token)
             return
 
         # ── Step N+2: Collect parallel ML results ──
@@ -2090,12 +2439,12 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             "total": total_steps,
             "step_title": "Calibrated Option A ML Ensemble",
             "message": "🤖 Finalizing calibrated ML ensemble scores...",
-        }, fallback_ws=websocket)
+        }, fallback_ws=websocket, run_token=run_token)
 
         ml_results = await ml_task
         if _is_cancelled():
             cancel_handled = True
-            await _handle_cancel(session_id, websocket)
+            await _handle_cancel(session_id, websocket, run_token=run_token)
             return
 
         # ── Step N+3: Fuse search + ML per claim ──
@@ -2106,7 +2455,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             "total": total_steps,
             "step_title": "Cascading Fusion Decision Engine",
             "message": "⚖️ Combining search + ML results per claim...",
-        }, fallback_ws=websocket)
+        }, fallback_ws=websocket, run_token=run_token)
 
         forensic_analysis = extraction.get("forensic_analysis")
         claim_verdicts = []
@@ -2122,7 +2471,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             "total": total_steps,
             "step_title": "Generating Multimodal Synthesis",
             "message": "📊 Generating aggregate verdict...",
-        }, fallback_ws=websocket)
+        }, fallback_ws=websocket, run_token=run_token)
 
         final_verdict, final_confidence = fusion.aggregate_claims(claim_verdicts)
 
@@ -2159,7 +2508,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
 
         if _is_cancelled():
             cancel_handled = True
-            await _handle_cancel(session_id, websocket)
+            await _handle_cancel(session_id, websocket, run_token=run_token)
             return
 
         first_cv = claim_verdicts[0] if claim_verdicts else {}
@@ -2170,6 +2519,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             "conclusion": overall_conclusion,
             "claims": claim_verdicts,
             "sources": all_sources,
+            "checked_at": retriever._current_short_date_str(),
             "highlights": list(set(all_highlights)),
             "search_stance": first_cv.get("search_stance"),
             "search_confidence": first_cv.get("search_confidence"),
@@ -2214,7 +2564,7 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
         await _broadcast_session(session_id, {
             "type": "result",
             "data": result_data,
-        }, fallback_ws=websocket)
+        }, fallback_ws=websocket, run_token=run_token)
 
         logger.info(
             f"✅ Pipeline complete for session {session_id[:8]}... → "
@@ -2223,19 +2573,19 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
 
     except asyncio.CancelledError:
         run_cancel_event.set()
-        _state.unregister_pipeline_task(session_id, current_task)
+        _state.unregister_pipeline_task(session_id, current_task, run_token=run_token)
         if ml_task is not None and not ml_task.done():
             ml_task.cancel()
         if not cancel_handled:
             cancel_handled = True
-            await _handle_cancel(session_id, websocket)
+            await _handle_cancel(session_id, websocket, run_token=run_token)
         return
     except Exception as e:
         logger.error(f"❌ Pipeline error for session {session_id[:8]}...: {e}", exc_info=True)
         await _broadcast_session(session_id, {
             "type": "error",
             "message": "An internal error occurred during analysis. Please try again.",
-        }, fallback_ws=websocket)
+        }, fallback_ws=websocket, run_token=run_token)
     finally:
         run_cancel_event.set()
         if ml_task is not None:
@@ -2244,13 +2594,13 @@ async def run_pipeline(session_id: str, input_data: dict, websocket: WebSocket, 
             elif not ml_task.cancelled():
                 _ = ml_task.exception()
         watchdog_task.cancel()
-        # Only release session pipeline state if THIS task still owns the session (never clobber a newer run)
-        _state.release_pipeline_if_owner(session_id, current_task)
+        # Only release session pipeline state if THIS run/task still owns the session (never clobber a newer run)
+        _state.release_pipeline_if_owner(session_id, current_task, run_token=run_token)
         if not await asyncio.to_thread(database.get_session, session_id):
             _state.cleanup_session(session_id)
 
 
-async def _handle_cancel(session_id: str, websocket: WebSocket):
+async def _handle_cancel(session_id: str, websocket: WebSocket, run_token: int | None = None):
     """Handle pipeline cancellation — persist DB row BEFORE releasing active slot & broadcasting cancelled."""
     if await asyncio.to_thread(database.get_session, session_id):
         try:
@@ -2263,7 +2613,7 @@ async def _handle_cancel(session_id: str, websocket: WebSocket):
             )
         except sqlite3.IntegrityError:
             pass
-    await _broadcast_session(session_id, {"type": "cancelled"}, fallback_ws=websocket)
+    await _broadcast_session(session_id, {"type": "cancelled"}, fallback_ws=websocket, run_token=run_token)
     logger.info(f"⏹️ Pipeline cancelled for session {session_id[:8]}...")
 
 
@@ -2276,7 +2626,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
     """
     origin = (websocket.headers.get("origin") or "").strip().rstrip("/").lower()
     host_header = websocket.headers.get("host") or ""
-    if origin and not _is_origin_allowed(origin, host_header, websocket.url.scheme):
+    if origin and not _is_origin_allowed(origin, host_header, _get_effective_scheme(websocket)):
         logger.warning(f"🚫 Rejected WebSocket from disallowed Origin: {origin!r}")
         await websocket.close(code=1008)
         return
@@ -2410,7 +2760,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                     })
                     continue
 
-                if not _state.try_claim_pipeline(session_id):
+                run_token = _state.claim_pipeline_token(session_id)
+                if run_token is None:
                     await _safe_ws_send(websocket, {
                         "type": "already_running",
                         "message": "An analysis is already running for this session. Wait or click Stop.",
@@ -2418,7 +2769,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                     continue
 
                 _track_task(
-                    asyncio.create_task(run_pipeline(session_id, input_data, websocket, preclaimed=True)),
+                    asyncio.create_task(
+                        run_pipeline(session_id, input_data, websocket, preclaimed=True, run_token=run_token)
+                    ),
                     label=f"pipeline_{session_id[:8]}",
                 )
 

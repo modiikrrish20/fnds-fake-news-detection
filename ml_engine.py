@@ -99,20 +99,45 @@ _HINGLISH_PARTICLES_RE = re.compile(
 )
 
 
+_MAX_ML_INPUT_CHARS = 40_000
+
+
+def _bound_ml_text(text: str) -> str:
+    """Cap huge texts (head + tail) before tokenization/regex scans to prevent OOM."""
+    if not isinstance(text, str):
+        return ""
+    if len(text) <= _MAX_ML_INPUT_CHARS:
+        return text
+    half = _MAX_ML_INPUT_CHARS // 2
+    return text[:half] + "\n" + text[-half:]
+
+
+def _is_non_latin_script_char(c: str) -> bool:
+    """Return True for non-Latin scripts (Devanagari/Indic/Arabic/Cyrillic/CJK), ignoring Latin diacritics like é/ü."""
+    cp = ord(c)
+    if cp <= 0x024F or (0x1E00 <= cp <= 0x1EFF):
+        return False
+    # Combining diacritical marks for Latin (U+0300..U+036F) are not non-Latin scripts
+    if 0x0300 <= cp <= 0x036F:
+        return False
+    return True
+
+
 def _is_multilingual_or_hinglish(text: str) -> bool:
     """Detect Devanagari / non-Latin alphabetic scripts or strong Hinglish cues to route to XLM-RoBERTa."""
-    if not text:
+    if not text or not isinstance(text, str):
         return False
+    bounded = _bound_ml_text(text)
     # Include Indic vowel signs (Mn/Mc) so Devanagari/Telugu/Gujarati matras are not undercounted
-    script_chars = [c for c in text if c.isalpha() or unicodedata.category(c) in ("Mn", "Mc")]
+    script_chars = [c for c in bounded if c.isalpha() or unicodedata.category(c) in ("Mn", "Mc")]
     if script_chars:
-        non_ascii_script = sum(1 for c in script_chars if ord(c) > 127)
-        if (non_ascii_script / len(script_chars)) >= 0.12:
+        non_latin_script = sum(1 for c in script_chars if _is_non_latin_script_char(c))
+        if (non_latin_script / len(script_chars)) >= 0.12:
             return True
-    cue_hits = len(_HINGLISH_CUES_RE.findall(text))
+    cue_hits = len(_HINGLISH_CUES_RE.findall(bounded))
     if cue_hits >= 2:
         return True
-    particle_hits = len(_HINGLISH_PARTICLES_RE.findall(text))
+    particle_hits = len(_HINGLISH_PARTICLES_RE.findall(bounded))
     if (cue_hits >= 1 and particle_hits >= 2) or particle_hits >= 4:
         return True
     return False
@@ -122,7 +147,7 @@ def _sanitize_temperature(raw_val, default: float = 1.0) -> float:
     try:
         t = float(raw_val)
         if math.isfinite(t) and t > 0.0:
-            return t
+            return max(0.05, min(100.0, t))
     except (TypeError, ValueError):
         pass
     return default
@@ -439,7 +464,7 @@ def reload_models() -> bool:
     """Atomically release old models and force-reload primary + secondary models from disk."""
     global _model, _tokenizer, _secondary_model, _secondary_tokenizer
     global _primary_params, _secondary_params, _loaded, _secondary_loaded
-    # Preserve strict _load_lock -> _infer_lock ordering so in-flight GPU inference finishes before reload
+    # Preserve strict _load_lock -> _infer_lock ordering across unload AND reload so no old GPU forward races with reload
     with _load_lock:
         with _infer_lock:
             _loaded = False
@@ -452,7 +477,7 @@ def reload_models() -> bool:
             _secondary_params = 0
             gc.collect()
             _empty_accelerator_cache()
-        return _load_model_unlocked()
+            return _load_model_unlocked()
 
 
 def is_model_loaded() -> bool:
@@ -555,7 +580,7 @@ def _infer_single_probs(
     to batched overlapping sliding-window inference for long articles (> max_len tokens).
     Returns (probs_calibrated, probs_raw) as CPU float32 tensors of shape (1, num_labels).
     """
-    text = text or ""
+    text = _bound_ml_text(text or "")
     # Non-Latin scripts (Devanagari/Indic) expand to 2-3x more BPE tokens per character
     char_threshold = max(64, max_len) if _is_multilingual_or_hinglish(text) else max(64, max_len * 2)
     use_sliding = len(text) > char_threshold
@@ -610,7 +635,8 @@ def _infer_single_probs(
     fallback_to_fp32 = False
     with _infer_lock, torch.inference_mode():
         outputs = model(**inputs)
-        logits = outputs.logits.float()
+        logits = outputs.logits.float().cpu()
+        del outputs
 
         # Guard against FP16 overflow (NaN/Inf) on MPS/CUDA by retrying in float32
         if not torch.isfinite(logits).all():
@@ -618,7 +644,11 @@ def _infer_single_probs(
             model.float()
             fallback_to_fp32 = True
             outputs = model(**inputs)
-            logits = outputs.logits.float()
+            logits = outputs.logits.float().cpu()
+            del outputs
+        del inputs
+        if use_sliding and getattr(target_device, "type", None) == "mps":
+            _empty_accelerator_cache()
 
     # Synchronize global FP16 flag & peer model cast under consistent lock ordering (_load_lock -> _infer_lock)
     if fallback_to_fp32:
@@ -641,9 +671,9 @@ def _infer_single_probs(
         raise ValueError("Model produced non-finite (NaN/Inf) logits even in float32.")
 
     safe_temp = _sanitize_temperature(temperature, default=1.0)
-    probs_raw = F.softmax(logits, dim=-1).cpu()
-    scaled_logits = logits / max(safe_temp, 1e-6)
-    probs_calibrated = F.softmax(scaled_logits, dim=-1).cpu()
+    probs_raw = F.softmax(logits, dim=-1)
+    scaled_logits = logits / max(safe_temp, 0.05)
+    probs_calibrated = F.softmax(scaled_logits, dim=-1)
 
     if probs_calibrated.shape[0] > 1:
         return _pool_window_probabilities(probs_calibrated, probs_raw)
@@ -664,8 +694,10 @@ def classify(text: str) -> Optional[dict]:
             "confidence_raw": float,    # uncalibrated (pre-temperature)
             "fake_probability": float, # calibrated P(Fake)
         }
-        or None if the model is unavailable.
+        or None if the model is unavailable or input is empty.
     """
+    if not isinstance(text, str) or not text.strip():
+        return None
     if not _loaded:
         if not load_model():
             return None
@@ -749,7 +781,7 @@ def classify(text: str) -> Optional[dict]:
                     label = "Fake" if predicted_idx == fake_idx else "Real"
                     confidence = float(sec_cal[0, predicted_idx].item())
                     confidence_raw = float(sec_raw[0, predicted_idx].item())
-                    if not (math.isfinite(confidence) and math.isfinite(fake_prob)):
+                    if not (math.isfinite(confidence) and math.isfinite(confidence_raw) and math.isfinite(fake_prob)):
                         return None
                     return {
                         "label": label,
@@ -790,7 +822,7 @@ def classify(text: str) -> Optional[dict]:
                         label = "Fake" if predicted_idx == fake_idx else "Real"
                         confidence = float(ens_cal[0, predicted_idx].item())
                         confidence_raw = float(ens_raw[0, predicted_idx].item())
-                        if not (math.isfinite(confidence) and math.isfinite(fake_prob)):
+                        if not (math.isfinite(confidence) and math.isfinite(confidence_raw) and math.isfinite(fake_prob)):
                             return None
                         return {
                             "label": label,
@@ -817,7 +849,7 @@ def classify(text: str) -> Optional[dict]:
                 fake_prob = (1.0 - pred_prob) if str(label).lower() == "real" else pred_prob
         confidence = float(probs_cal[0, predicted_idx].item())
         confidence_raw = float(probs_raw[0, predicted_idx].item())
-        if not (math.isfinite(confidence) and math.isfinite(fake_prob)):
+        if not (math.isfinite(confidence) and math.isfinite(confidence_raw) and math.isfinite(fake_prob)):
             return None
 
         return {
@@ -837,6 +869,8 @@ def classify_batch(texts: list[str]) -> list[Optional[dict]]:
     Classify multiple texts cleanly. Uses dynamic-length inference per claim
     so short claims finish in milliseconds without fixed-512 padding overhead.
     """
+    if not texts:
+        return []
     if not _loaded:
         if not load_model():
             return [None] * len(texts)
@@ -904,18 +938,20 @@ def analyze_style(text: str) -> dict:
             "clickbait_matches": [],
         }
 
+    bounded = _bound_ml_text(text)
+
     # ── CAPS ratio ──
-    alpha_chars = [c for c in text if c.isalpha()]
+    alpha_chars = [c for c in bounded if c.isalpha()]
     if alpha_chars:
         caps_ratio = sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars)
     else:
         caps_ratio = 0.0
 
     # ── Exclamation count ──
-    exclamation_count = text.count("!")
+    exclamation_count = bounded.count("!")
 
     # ── Clickbait patterns ──
-    clickbait_matches = [m.group(0) for m in _CLICKBAIT_RE.finditer(text)]
+    clickbait_matches = [m.group(0) for m in _CLICKBAIT_RE.finditer(bounded)]
     clickbait_score = len(clickbait_matches)
 
     return {
@@ -968,10 +1004,10 @@ def find_highlights(text: str) -> list[str]:
 
     Returns a deduplicated list of matched words (lowercased).
     """
-    if not text:
+    if not text or not isinstance(text, str):
         return []
 
-    matches = _SENSATIONALIST_RE.findall(text)
+    matches = _SENSATIONALIST_RE.findall(_bound_ml_text(text))
     # Deduplicate while preserving order, lowercase
     seen = set()
     result = []

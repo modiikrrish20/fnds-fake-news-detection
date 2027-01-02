@@ -23,6 +23,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "training_scripts_backup"))
 
+import cache
 import credibility
 import database
 import eval as eval_mod
@@ -720,10 +721,667 @@ class TestPhase1To3HardeningRegressions:
     def test_frontend_phase2_markup_and_theme_init_present(self):
         with open(os.path.join(PROJECT_ROOT, "frontend", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        assert "/static/theme-init.js?v=17" in html
-        assert "/static/style.css?v=17" in html
-        assert "/static/script.js?v=17" in html
+        assert "/static/theme-init.js?v=21" in html
+        assert "/static/style.css?v=21" in html
+        assert "/static/script.js?v=21" in html
         assert '<span class="suggestion-title">' in html
         assert 'role="progressbar"' in html
         assert "<fieldset" in html
         assert os.path.isfile(os.path.join(PROJECT_ROOT, "frontend", "theme-init.js"))
+
+    def test_frontend_hides_internal_models_and_fusion_cases(self):
+        with open(os.path.join(PROJECT_ROOT, "frontend", "index.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+        with open(os.path.join(PROJECT_ROOT, "frontend", "script.js"), "r", encoding="utf-8") as f:
+            js = f.read()
+
+        # Sidebar model telemetry & internal copy removed from index.html
+        for forbidden_html in (
+            "model-status-panel",
+            "status-roberta",
+            "status-feedback-count",
+            "Engine Telemetry",
+            "Dual-Encoder",
+            "915M",
+            "Cascade Architecture",
+            "dual-engine",
+        ):
+            assert forbidden_html not in html, f"Unexpected internal UI text in index.html: {forbidden_html}"
+
+        # Per-claim ML tag, Case badge, fusion flag, and model telemetry polling removed from script.js
+        for forbidden_js in (
+            "engine-tag ml",
+            "engine-tag fusion-case",
+            "fusion-flag",
+            "Dual-Encoder ML:",
+            "Case ${",
+            "updateModelStatus",
+            "local ML ensemble",
+            "dual-engine",
+        ):
+            assert forbidden_js not in js, f"Unexpected internal UI reference in script.js: {forbidden_js}"
+        assert "sanitizeProgressDisplay" in js
+
+    def test_instant_chat_intent_matches_greetings_and_never_matches_factual_questions(self):
+        for prompt in ("who are you ?", "Who are you?", "hi", "Hello!", "what can you do?", "thanks", "tum kaun ho?", "what's up", "test"):
+            res = extractor._detect_instant_chat_intent(prompt)
+            assert res is not None and res["intent"] == "chat" and res["claims"] == [], f"Failed on {prompt!r}"
+            assert res.get("chat_reply") and "FNDS" in res["chat_reply"] or "welcome" in (res.get("chat_reply") or "").lower()
+
+        for factual in (
+            "Did NASA confirm an asteroid will hit Earth tomorrow?",
+            "COVID-19 vaccines have microchips inside them",
+            "Is the earth flat?",
+            "Kya 5000 ka naya note aa raha hai?",
+            "https://www.reuters.com/science/",
+        ):
+            assert extractor._detect_instant_chat_intent(factual) is None, f"False chat match on {factual!r}"
+
+    def test_extractor_parses_explicit_non_claim_and_chat_intents_without_fallback(self):
+        payload = json.dumps({
+            "intent": "non_claim",
+            "claims": [],
+            "chat_reply": "That sounds like a personal opinion rather than a checkable factual claim.",
+            "title": "Personal Food Opinion",
+            "language": "en",
+        })
+        parsed = extractor._parse_extraction_response(payload, "Pizza is the best food in the world")
+        assert parsed["intent"] == "non_claim"
+        assert parsed["claims"] == []
+        assert "personal opinion" in (parsed.get("chat_reply") or "").lower()
+        assert not parsed.get("is_fallback")
+
+    def test_ws_chat_and_non_claim_fast_path_skips_search_ml_and_blocks_feedback(self, isolated_db):
+        client = TestClient(main.app)
+        sid = client.post("/api/sessions").json()["id"]
+
+        # 1. Conversational prompt ("who are you ?") -> CHAT fast-path, zero search/ML calls
+        with (
+            patch.object(retriever, "verify_claim", new_callable=AsyncMock) as mock_search,
+            patch.object(ml_engine, "analyze") as mock_ml,
+            patch.object(extractor, "generate_chat_reply", new=AsyncMock(return_value="I'm **FNDS**, your real-time fact-checking assistant.")),
+        ):
+            with client.websocket_connect(f"/ws/{sid}") as ws:
+                ws.send_json({"type": "analyze", "text": "who are you ?"})
+                result_msg = None
+                for _ in range(10):
+                    msg = ws.receive_json()
+                    if msg.get("type") == "result":
+                        result_msg = msg["data"]
+                        break
+            assert result_msg is not None
+            assert result_msg["verdict"] == "CHAT"
+            assert result_msg["confidence"] is None
+            assert result_msg["claims"] == []
+            assert "FNDS" in result_msg["conclusion"]
+            assert mock_search.await_count == 0
+            assert mock_ml.call_count == 0
+
+            # Feedback API must reject non-verdict CHAT messages (protects retraining DB)
+            fb_resp = client.post(
+                "/api/feedback",
+                data={"message_id": str(result_msg["id"]), "session_id": sid, "feedback_type": "positive"},
+            )
+            assert fb_resp.status_code == 400
+
+        # 2. Subjective opinion ("Pizza is the best food") -> NOT_A_CLAIM fast-path, zero search/ML calls
+        non_claim_extraction = {
+            "intent": "non_claim",
+            "claims": [],
+            "chat_reply": "That's a personal opinion rather than a verifiable factual claim.",
+            "title": "Opinion About Pizza",
+            "language": "en",
+            "original_text": "Pizza is the best food",
+            "forensic_analysis": None,
+        }
+        with (
+            patch.object(extractor, "extract_claims", new=AsyncMock(return_value=non_claim_extraction)),
+            patch.object(retriever, "verify_claim", new_callable=AsyncMock) as mock_search2,
+            patch.object(ml_engine, "analyze") as mock_ml2,
+        ):
+            with client.websocket_connect(f"/ws/{sid}") as ws:
+                ws.send_json({"type": "analyze", "text": "Pizza is the best food"})
+                result_msg2 = None
+                for _ in range(10):
+                    msg = ws.receive_json()
+                    if msg.get("type") == "result":
+                        result_msg2 = msg["data"]
+                        break
+            assert result_msg2 is not None
+            assert result_msg2["verdict"] == "NOT_A_CLAIM"
+            assert result_msg2["confidence"] is None
+            assert result_msg2["claims"] == []
+            assert mock_search2.await_count == 0
+            assert mock_ml2.call_count == 0
+
+    def test_frontend_supports_chat_and_non_claim_chatgpt_style_bubbles(self):
+        with open(os.path.join(PROJECT_ROOT, "frontend", "script.js"), "r", encoding="utf-8") as f:
+            js = f.read()
+        with open(os.path.join(PROJECT_ROOT, "frontend", "style.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+        assert 'rawVerdict === "CHAT" || rawVerdict === "NOT_A_CLAIM"' in js
+        assert "chat-reply-bubble" in js
+        assert "non-claim-pill" in js
+        assert ".chat-reply-bubble" in css
+        assert ".non-claim-pill" in css
+
+    def test_followup_chat_intent_and_context_aware_are_you_sure_reply(self, isolated_db):
+        # Unambiguous follow-ups across doubt, why/explain, Hindi/Hinglish, sources, and pushback
+        for followup in (
+            "are you sure?",
+            "pakka?",
+            "really?",
+            "why?",
+            "explain in hindi",
+            "hindi me batao",
+            "proof?",
+            "sources?",
+            "you're wrong",
+            "galat hai",
+            "summarize",
+            "how do you know?",
+        ):
+            res = extractor._detect_followup_chat_intent(followup)
+            assert res is not None and res["intent"] == "chat" and res["claims"] == [], f"Missed follow-up {followup!r}"
+
+        # Factual claims must NEVER match follow-up bypass
+        for claim in (
+            "Did NASA confirm an asteroid hitting Earth tomorrow?",
+            "COVID-19 vaccines contain microchips",
+            "Why did the RBI withdraw the 2000 rupee note in 2023?",
+        ):
+            assert extractor._detect_followup_chat_intent(claim) is None, f"False follow-up match on {claim!r}"
+
+        # Offline fallback on "are you sure?" and "proof?" must reference prior fact-check claim/verdict/sources
+        history = [
+            {"role": "user", "text": "Avengers Secret Wars is delayed"},
+            {
+                "role": "assistant",
+                "verdict": "FAKE",
+                "confidence": 0.90,
+                "conclusion": "Marvel has not announced a delay for Avengers Secret Wars.",
+                "claims": ["Avengers Secret Wars is delayed"],
+                "sources": ["Variety", "The Hollywood Reporter"],
+            },
+        ]
+        sure_reply = extractor._default_chat_reply("are you sure?", "chat", history)
+        assert "Avengers Secret Wars" in sure_reply
+        assert "FAKE" in sure_reply
+        assert "Variety" in sure_reply
+
+        proof_reply = extractor._default_chat_reply("proof?", "chat", history)
+        assert "Variety" in proof_reply and "The Hollywood Reporter" in proof_reply
+
+        # End-to-end WebSocket: prior fact-check in DB -> user asks "are you sure?" -> context-aware CHAT reply
+        client = TestClient(main.app)
+        sid = client.post("/api/sessions").json()["id"]
+        database.update_session_title(sid, "Avengers Secret Wars Delay")
+        database.add_message(sid, "user", content_text="Avengers Secret Wars is delayed")
+        database.add_message(
+            sid,
+            "assistant",
+            content_text="Avengers Secret Wars is delayed",
+            claims_json=json.dumps([{"claim": "Avengers Secret Wars is delayed", "verdict": "FAKE", "confidence": 0.9}]),
+            verdict="FAKE",
+            confidence=0.9,
+            conclusion="No official announcement confirms a delay.",
+            sources_json=json.dumps([{"title": "Variety", "url": "https://variety.com/example"}]),
+        )
+
+        captured_history = {}
+
+        async def fake_chat_reply(user_text, intent="chat", language="en", conversation_history=None):
+            captured_history["history"] = conversation_history
+            return extractor._default_chat_reply(user_text, intent, conversation_history)
+
+        with (
+            patch.object(retriever, "verify_claim", new_callable=AsyncMock) as mock_search,
+            patch.object(ml_engine, "analyze") as mock_ml,
+            patch.object(extractor, "generate_chat_reply", side_effect=fake_chat_reply),
+        ):
+            with client.websocket_connect(f"/ws/{sid}") as ws:
+                ws.send_json({"type": "analyze", "text": "are you sure?"})
+                result_msg = None
+                for _ in range(10):
+                    msg = ws.receive_json()
+                    if msg.get("type") == "result":
+                        result_msg = msg["data"]
+                        break
+
+        assert result_msg is not None
+        assert result_msg["verdict"] == "CHAT"
+        assert result_msg["confidence"] is None
+        assert "Avengers Secret Wars" in result_msg["conclusion"]
+        assert "Variety" in result_msg["conclusion"]
+        assert mock_search.await_count == 0
+        assert mock_ml.call_count == 0
+        assert captured_history.get("history") and len(captured_history["history"]) == 2
+        # Established session title must be preserved after follow-up
+        assert database.get_session(sid)["title"] == "Avengers Secret Wars Delay"
+
+    def test_retriever_query_cleanup_broadened_retry_and_mixed_stance_fusion(self):
+        # 1. FastQuery strips trailing punctuation so search engines don't get broken queries
+        q = asyncio.run(retriever._generate_search_query("The iPhone 20 was released last week."))
+        assert not q.endswith(".")
+        assert "iPhone" in q and "20" in q
+
+        # 2. Broadened query strips relative time noise ("last week") for fallback search retry
+        broad = retriever._build_broadened_query("The iPhone 20 was released last week.", q)
+        assert broad is not None
+        assert "last" not in broad.lower() and "week" not in broad.lower()
+        assert "iphone" in broad.lower() and "20" in broad.lower()
+
+        # 3. verify_claim retries once with broadened query when initial search returns []
+        search_calls: list[str] = []
+
+        async def fake_ddg(query_str):
+            search_calls.append(query_str)
+            if len(search_calls) == 1:
+                return []
+            return [
+                {"title": "Apple iPhone 18 Pro", "href": "https://www.apple.com/iphone/", "body": "iPhone 18 Pro is on sale; iPhone 20 not released."},
+                {"title": "MacRumors iPhone 20", "href": "https://www.macrumors.com/iphone-20/", "body": "No iPhone 20 launch occurred last week."},
+            ]
+
+        fake_verdict = {
+            "provider": "Groq",
+            "stance": "MIXED",
+            "confidence": 0.85,
+            "supports_count": 1,
+            "contradicts_count": 1,
+            "conclusion": "iPhone 18 Pro and Pro Max are on sale, while standard iPhone 18 launches later.",
+        }
+        with (
+            patch.object(retriever, "_duckduckgo_search", side_effect=fake_ddg),
+            patch.object(retriever, "_extract_deep_articles", new=AsyncMock(return_value=[])),
+            patch.object(retriever, "_llm_full_verdict", new=AsyncMock(return_value=fake_verdict)),
+        ):
+            res = asyncio.run(retriever.verify_claim("The iPhone 18 series is currently being released or is on sale."))
+
+        assert len(search_calls) == 2
+        assert res["stance"] == "MIXED"
+        assert res["evidence_level"] in ("CONFLICTING", "MODERATE")
+
+        # 4. _parse_llm_verdict_json accepts MIXED and fusion.fuse_claim resolves to MIXED (not FAKE 98%)
+        parsed = retriever._parse_llm_verdict_json('{"stance": "MIXED", "confidence": 0.85, "supports_count": 1, "contradicts_count": 1, "conclusion": "Partial release."}')
+        assert parsed is not None and parsed["stance"] == "MIXED"
+        fused = fusion.fuse_claim(res, {"ml_label": "Fake", "ml_confidence": 0.90, "ml_confidence_raw": 0.92, "highlights": [], "features": {}})
+        assert fused["verdict"] == "MIXED"
+
+    def test_fresh_news_date_normalization_rss_parser_and_recency_ranking(self):
+        # 1. Date normalization across ISO, RFC-2822 RSS, YYYY-MM, human date, relative age, and future rejection
+        assert retriever._normalize_published_date("2026-12-30T14:22:00+00:00") == ("2026-12-30", "Dec 30, 2026")
+        assert retriever._normalize_published_date("Wed, 30 Dec 2026 10:00:00 GMT") == ("2026-12-30", "Dec 30, 2026")
+        assert retriever._normalize_published_date("2026-12") == ("2026-12", "Dec 2026")
+        assert retriever._normalize_published_date("Dec 28, 2026") == ("2026-12-28", "Dec 28, 2026")
+        rel_iso, rel_lbl = retriever._normalize_published_date("2 days ago")
+        assert rel_iso is not None and rel_lbl is not None
+        assert retriever._normalize_published_date("2099-05-01") == (None, None)
+        assert retriever._normalize_published_date("1985-01-01") == (None, None)
+
+        # 2. Safe Google News RSS XML parser (extracts pubDate, publisher, clean snippet; rejects DOCTYPE/XXE)
+        sample_rss = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Apple iPhone 18 Pro Review - MacRumors</title>
+            <link>https://news.google.com/rss/articles/CBMiTest123</link>
+            <pubDate>Wed, 30 Dec 2026 10:00:00 GMT</pubDate>
+            <description>&lt;a href="https://example.com"&gt;Apple launched iPhone 18 Pro in Sept 2026.&lt;/a&gt;</description>
+            <source url="https://www.macrumors.com">MacRumors</source>
+          </item>
+          <item>
+            <title>Bad Scheme Link</title>
+            <link>javascript:alert(1)</link>
+            <pubDate>Wed, 30 Dec 2026 10:00:00 GMT</pubDate>
+          </item>
+        </channel></rss>"""
+        rss_items = retriever._parse_google_news_rss(sample_rss)
+        assert len(rss_items) == 1
+        assert rss_items[0]["published_at"] == "2026-12-30"
+        assert rss_items[0]["published_label"] == "Dec 30, 2026"
+        assert rss_items[0]["publisher"] == "MacRumors"
+        assert "<a " not in rss_items[0]["body"]
+
+        xxe_rss = '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><rss><channel><item><title>&xxe;</title><link>https://example.com</link></item></channel></rss>'
+        assert retriever._parse_google_news_rss(xxe_rss) == []
+
+        # 3. Merge & recency ranking merges missing dates onto duplicate URLs and ranks fresh authoritative sources above stale blogs
+        news = [
+            {
+                "title": "iPhone 18 Pro Lineup Guide",
+                "url": "https://www.reuters.com/tech/iphone-18/?utm_source=ddg",
+                "body": "Reuters reports iPhone 18 Pro launched Sept 2026.",
+                "date": "2026-12-30T09:00:00Z",
+            }
+        ]
+        text = [
+            {
+                "title": "iPhone 18 Pro Lineup Guide",
+                "href": "https://reuters.com/tech/iphone-18",
+                "body": "Short text snippet.",
+            },
+            {
+                "title": "Old Rumor Post From 2022",
+                "href": "https://randomblog.example/old-iphone",
+                "body": "Old rumor post.",
+                "date": "2022-03-10",
+            },
+        ]
+        merged = retriever._merge_and_rank_search_results(
+            news, text, rss_items, max_results=5, query="Apple iPhone 18 Pro"
+        )
+        assert len(merged) == 3  # Reuters deduplicated cleanly across news+text
+        assert merged[0]["href"].startswith("https://www.reuters.com/")
+        assert merged[0]["published_at"] == "2026-12-30"
+        assert merged[0]["published_label"] == "Dec 30, 2026"
+        assert merged[-1]["href"] == "https://randomblog.example/old-iphone"
+
+        # 4. Relevance-gated recency drops unrelated breaking RSS noise (e.g., Silver Price on an RBI 5000 note query)
+        rbi_text = [
+            {
+                "title": "RBI has neither released Rs 5000 note nor announced new denomination",
+                "href": "https://factly.in/rbi-5000-note-factcheck",
+                "body": "Reserve Bank of India confirmed no 5000 rupee note has been issued.",
+                "date": "2025-01-06",
+            }
+        ]
+        offtopic_rss = [
+            {
+                "title": "Silver Price Today: Chandi Ka Bhav Rises",
+                "href": "https://news.google.com/rss/articles/CBMiOffTopic1",
+                "body": "Silver rates rose across Indian bullion markets today.",
+                "date": "2026-12-30",
+                "source_kind": "rss",
+            }
+        ]
+        filtered = retriever._merge_and_rank_search_results(
+            [], rbi_text, offtopic_rss, max_results=5, query="RBI launched 5000 rupee note"
+        )
+        assert len(filtered) == 1
+        assert "factly.in" in filtered[0]["href"]
+
+    def test_time_sensitive_cache_bypass_and_dated_source_ui_hooks(self):
+        # Breaking / recent / dynamic queries across ALL domains must bypass extraction cache
+        for fresh_q in (
+            "RBI launched a new 5000 rupee note last week",
+            "India won the FIFA World Cup 2026",
+            "Donald Trump is currently the President of the United States",
+            "Supreme Court banned cryptocurrency in India",
+            "latest gold price in India",
+            "ISRO Gaganyaan mission announced for this year",
+            "aaj ka petrol rate kya hai",
+            "Who won the IPL final yesterday?",
+            "Samsung Galaxy S27 release last week",
+        ):
+            assert main._is_time_sensitive_query(fresh_q) is True, f"Expected time-sensitive bypass for {fresh_q!r}"
+
+        for timeless_q in (
+            "Water boils at 100 degrees Celsius",
+            "The Great Wall of China is visible from space",
+            "Sharks are mammals",
+        ):
+            assert main._is_time_sensitive_query(timeless_q) is False, f"Unexpected cache bypass for {timeless_q!r}"
+
+        # Regional Google News RSS edition selector works globally (India/Hinglish -> IN, global -> US)
+        assert retriever._select_google_news_edition("RBI repo rate cut India") == ("en-IN", "IN", "IN:en")
+        assert retriever._select_google_news_edition("ISRO Gaganyaan launch") == ("en-IN", "IN", "IN:en")
+        assert retriever._select_google_news_edition("FIFA World Cup 2026 winner") == ("en-US", "US", "US:en")
+        assert retriever._select_google_news_edition("NASA Artemis moon mission") == ("en-US", "US", "US:en")
+
+        # Frontend includes dated source badge + checked-at timestamp without leaking internal ML/case strings
+        with open(os.path.join(PROJECT_ROOT, "frontend", "script.js"), "r", encoding="utf-8") as f:
+            js = f.read()
+        with open(os.path.join(PROJECT_ROOT, "frontend", "style.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+        assert "source-date-badge" in js and "sources-checked-at" in js
+        assert ".source-date-badge" in css and ".sources-checked-at" in css
+        assert "onclick=" not in js
+
+
+class TestEndToEndDeepAuditRegressions:
+    def test_sanitizer_block_html_dns_subclass_url_norm_and_secret_redaction(self, monkeypatch):
+        # Block tags insert space rather than gluing words
+        assert sanitizer.sanitize_input("<h1>M4</h1><p>Stock</p>") == "M4 Stock"
+        # Math comparisons are not truncated by dangling tag stripper, while unclosed <script>/<img> are stripped
+        assert sanitizer.sanitize_input("x<y is false") == "x<y is false"
+        assert sanitizer.sanitize_input("<b>Note:</b> x<y is false") == "Note: x<y is false"
+        assert sanitizer.sanitize_input("Hello <script>alert(1)") == "Hello"
+        assert sanitizer.sanitize_input("Hello <img src=x onerror=alert(1)") == "Hello"
+        # DNSResolutionError is a ValueError subclass for backwards compatibility
+        assert issubclass(sanitizer.DNSResolutionError, ValueError)
+        # host:port and query-string :// normalization
+        assert sanitizer.normalize_http_url("example.com:8080/news?ref=https://a.test") == "https://example.com:8080/news?ref=https://a.test"
+        # Extended secret redaction (env-configured keys + known prefixes + Basic auth)
+        monkeypatch.setenv("SERPER_API_KEY", "secret9999abcdef")
+        leaked = "TAVILY_API_KEY=tvly-dev-abcdef1234567890 SERPER_API_KEY=secret9999abcdef Authorization: Basic dXNlcjpwYXNz"
+        redacted = sanitizer.redact_secrets(leaked)
+        assert "tvly-dev-abcdef1234567890" not in redacted
+        assert "secret9999abcdef" not in redacted
+        assert "dXNlcjpwYXNz" not in redacted
+
+    def test_credibility_idna_satire_bypass_and_google_news_publisher_scoring(self):
+        # Fullwidth / ideographic dot satire spoofing must still map to theonion.com satire tier
+        assert credibility.extract_domain("https://theonion\u3002com/story") == "theonion.com"
+        assert credibility.score_domain("https://\uff54\uff48\uff45\uff4f\uff4e\uff49\uff4f\uff4e.com/story")["credibility_tier"] == "satire_or_low_credibility"
+        # news.google.com stays unknown unless a verified publisher is supplied
+        assert credibility.score_domain("https://news.google.com/rss/articles/CBMiTest")["credibility_tier"] == "unknown"
+        annotated, summary = credibility.annotate_sources([
+            {"url": "https://news.google.com/rss/articles/CBMiTest", "publisher": "Reuters"},
+            {"url": "https://news.google.com/rss/articles/CBMiUnknown", "publisher": "Random Local Blog"},
+        ])
+        assert annotated[0]["credibility_tier"] == "authoritative"
+        assert annotated[1]["credibility_tier"] == "unknown"
+        assert summary["authoritative_count"] == 1
+
+    def test_retriever_unicode_words_negative_numbers_strict_filter_and_parallel_timeout(self, monkeypatch):
+        # Indic combining marks remain intact (never split mid-grapheme)
+        hi_words = retriever._extract_unicode_words("भारत सरकार ने नई योजना शुरू की")
+        assert "भारत" in hi_words and "सरकार" in hi_words and "योजना" in hi_words
+        # Negative numbers survive operator stripping while -exclude does not
+        cleaned = retriever._strip_search_operators("temperature dropped -40 degrees -spam (site:evil.com)")
+        assert "-40" in cleaned and "evil.com" not in cleaned and "-spam" not in cleaned
+        # Single-char alphanumeric tokens like GTA 6 / Vitamin D survive query trimming while lowercase 'a' does not
+        assert retriever._keep_query_word("6") is True
+        assert retriever._keep_query_word("D") is True
+        assert retriever._keep_query_word("a") is False
+        # Off-topic 0-hit web results are dropped and headline publisher suffixes deduplicate
+        merged = retriever._merge_and_rank_search_results(
+            news_results=[],
+            text_results=[
+                {"title": "Unrelated Weather Forecast", "href": "https://weather.example/rain", "body": "Rain expected tomorrow"},
+                {"title": "Apple unveils iPhone 18 Pro", "href": "https://reuters.com/tech/iphone-18", "body": "Apple launched iPhone 18 Pro."},
+            ],
+            rss_results=[
+                {"title": "Apple unveils iPhone 18 Pro - Reuters", "href": "https://news.google.com/rss/articles/CBMiDup", "body": "Apple launched iPhone 18 Pro.", "publisher": "Reuters", "source_kind": "rss"},
+            ],
+            max_results=5,
+            query="Apple iPhone 18 Pro launch",
+        )
+        assert len(merged) == 1
+        assert "reuters.com" in merged[0]["href"]
+        # _empty_result includes provenance, confidence, and checked_at
+        empty = retriever._empty_result("test claim")
+        assert empty["evidence_origin"] == "none"
+        assert empty["confidence"] == 0.0
+        assert isinstance(empty.get("checked_at"), str) and empty["checked_at"]
+        # Negation guard on fact-check headline stance
+        assert retriever._detect_factcheck_headline_stance(
+            "NASA confirmed mission",
+            [{"title": "Not a hoax: NASA confirms Artemis mission timeline", "url": "https://snopes.com/fact-check/nasa-artemis"}],
+            ["NASA officially confirmed the schedule."],
+        ) is None
+
+    def test_extractor_error_isolation_think_tags_followups_and_cache_safety(self, isolated_db):
+        extractor._PROVIDER_COOLDOWN.clear()
+        # 400 / ProxyError must NOT poison provider cooldowns
+        extractor._record_provider_error("groq:qwen", RuntimeError("400 Bad Request invalid JSON"))
+        extractor._record_provider_error("groq:qwen", RuntimeError("407 Proxy Authentication Required"))
+        assert extractor._is_provider_cooled_down("groq:qwen") is False
+        # Read timeout cools ONLY the failing model, leaving sibling models on the same provider active
+        extractor._record_provider_error("groq:model-a", TimeoutError("read timeout exceeded"))
+        assert extractor._is_provider_cooled_down("groq:model-a") is True
+        assert extractor._is_provider_cooled_down("groq:model-b") is False
+        # Bare 403 cools only the model; 401 cools provider-wide :auth
+        extractor._record_provider_error("gemini:model-a", RuntimeError("Error code: 403 forbidden for this model"))
+        assert extractor._is_provider_cooled_down("gemini:model-a") is True
+        assert extractor._is_provider_cooled_down("gemini:model-b") is False
+        extractor._record_provider_error("gemini:model-a", RuntimeError("Error code: 401 invalid api key"))
+        assert extractor._is_provider_cooled_down("gemini:model-b") is True
+        extractor._PROVIDER_COOLDOWN.clear()
+
+        # Orphan </think> stripped and math angle brackets preserved in reply formatting
+        assert extractor._strip_think_tags("internal reasoning</think>{\"intent\": \"fact_check\"}") == '{"intent": "fact_check"}'
+        formatted = extractor._clean_chat_reply("Normal blood pressure is <120 and >80 mmHg.")
+        assert "<120" in formatted and ">80" in formatted
+
+        # Expanded follow-up detection & mid-conversation "what is this?" guard
+        history = [{"role": "user", "text": "iPhone 20 released"}, {"role": "assistant", "verdict": "FAKE", "conclusion": "No iPhone 20."}]
+        for q in ("why fake?", "give me proof", "show me sources", "explain that in hindi", "what's the source?"):
+            res = extractor._detect_followup_chat_intent(q, conversation_history=history)
+            assert res is not None and res.get("intent") == "chat" and res.get("chat_reply") is None, f"Expected follow-up match for {q!r}"
+        assert extractor._detect_instant_chat_intent("what is this?", conversation_history=history) is None
+
+        # allow_conversational=False rejects chat-only JSON responses from URL/image extraction
+        with patch.object(extractor, "_call_groq_text", new=AsyncMock(return_value='{"intent": "chat", "chat_reply": "Hi!", "claims": []}')), \
+             patch.object(extractor, "_call_gemini_text", new=AsyncMock(return_value=None)), \
+             patch.object(extractor, "_call_muse_text", new=AsyncMock(return_value=None)), \
+             patch.object(extractor, "_call_deepseek_text", new=AsyncMock(return_value=None)), \
+             patch.object(extractor, "_call_nemotron_text", new=AsyncMock(return_value=None)), \
+             patch.object(extractor, "_call_local_ollama_text", new=AsyncMock(return_value=None)):
+            res_url = asyncio.run(
+                extractor._run_text_extraction_chain("https://example.com/news", "https://example.com/news", allow_conversational=False)
+            )
+        assert res_url is None
+        fb = extractor._fallback_result("https://example.com/news")
+        assert fb["intent"] == "fact_check"
+        assert fb["is_fallback"] is True
+
+        # Cache rejects fallback results and evicts corrupt rows
+        cache.set_cached("sample fallback claim", {"claims": ["sample"], "is_fallback": True})
+        assert cache.get_cached("sample fallback claim") is None
+        bad_key = cache.make_key("corrupt row claim")
+        with database.get_db() as conn:
+            conn.execute(
+                "INSERT INTO claim_cache (cache_key, model_version, result_json, created_at) VALUES (?, ?, ?, ?)",
+                (bad_key, cache.EXTRACTION_MODEL_VERSION, '["not-a-dict"]', 1.0),
+            )
+            conn.commit()
+        assert cache.get_cached("corrupt row claim") is None
+
+    def test_fusion_ml_engine_db_and_main_hardening(self, isolated_db, monkeypatch):
+        # Fusion: evidence_origin="none" + 0 sources + INCONCLUSIVE must NOT trigger uncapped Case 3 ML FAKE
+        res_no_web = fusion.fuse_claim(
+            search_result={
+                "claim": "iPhone 20 released last week",
+                "stance": "INCONCLUSIVE",
+                "evidence_level": "NONE",
+                "evidence_origin": "none",
+                "confidence": 0.2,
+                "supports_count": 0,
+                "contradicts_count": 0,
+                "sources": [],
+                "checked_at": "Jan 2, 2027",
+            },
+            ml_result={"ml_label": "Fake", "ml_confidence": 0.96},
+        )
+        assert res_no_web["verdict"] == "UNVERIFIED"
+        assert res_no_web["confidence"] <= 0.45
+        assert res_no_web["checked_at"] == "Jan 2, 2027"
+
+        # Fusion: Case 5 MIXED requires non-low-credibility sources and uses search confidence (<= 0.85)
+        res_mixed = fusion.fuse_claim(
+            search_result={
+                "claim": "iPhone 18 series is out now",
+                "stance": "MIXED",
+                "evidence_level": "MIXED",
+                "evidence_origin": "web",
+                "confidence": 0.72,
+                "supports_count": 2,
+                "contradicts_count": 2,
+                "sources": [{"url": "https://www.apple.com/iphone/", "credibility_tier": "authoritative"}],
+                "source_credibility": {"tier": "authoritative", "high_cred_count": 1, "low_cred_count": 0, "max_score": 1.0},
+            },
+            ml_result={"ml_label": "Fake", "ml_confidence": 0.99},
+        )
+        assert res_mixed["verdict"] == "MIXED"
+        assert res_mixed["confidence"] <= 0.85
+
+        # ML Engine empty guards, Latin diacritics English routing, temperature clamp
+        assert ml_engine.classify("") is None
+        assert ml_engine.classify("   ") is None
+        assert ml_engine.classify_batch([]) == []
+        assert ml_engine._is_multilingual_or_hinglish("Café naïve résumé Pokémon") is False
+        assert 0.05 <= ml_engine._sanitize_temperature(0.0001) <= 100.0
+        assert 0.05 <= ml_engine._sanitize_temperature(9999.0) <= 100.0
+
+        # PipelineState run_token prevents stale task from releasing a newer run's lock
+        state = main._PipelineState()
+        t1 = state.claim_pipeline_token("sess-race")
+        assert t1 is not None and t1 > 0
+        assert state.claim_pipeline_token("sess-race") is None
+        state.finish_pipeline_terminal("sess-race", run_token=t1 + 999)
+        assert state.is_active("sess-race") is True  # mismatched token ignored
+        state.finish_pipeline_terminal("sess-race", run_token=t1)
+        assert state.is_active("sess-race") is False
+
+        # _get_effective_scheme respects X-Forwarded-Proto ONLY from trusted proxy IPs
+        fake_trusted = MagicMock()
+        fake_trusted.url.scheme = "http"
+        fake_trusted.client.host = "10.0.0.5"
+        fake_trusted.headers = {"x-forwarded-proto": "https"}
+        monkeypatch.setattr(main, "_TRUSTED_PROXY_IPS", frozenset({"10.0.0.5"}))
+        assert main._get_effective_scheme(fake_trusted) == "https"
+        fake_untrusted = MagicMock()
+        fake_untrusted.url.scheme = "http"
+        fake_untrusted.client.host = "203.0.113.9"
+        fake_untrusted.headers = {"x-forwarded-proto": "https"}
+        assert main._get_effective_scheme(fake_untrusted) == "http"
+
+        # DB session stats ignore CHAT/NOT_A_CLAIM; export rejects CHAT with 400 and hides ML/Case labels
+        sid = str(uuid.uuid4())
+        database.create_session(sid, "Audit Test")
+        chat_id = database.add_message(sid, "assistant", verdict="CHAT", confidence=1.0, conclusion="Hello! I am FNDS.")
+        fact_id = database.add_message(
+            sid, "assistant", verdict="FAKE", confidence=0.92,
+            claims_json=json.dumps([{"claim": "iPhone 20 released", "verdict": "FAKE", "confidence": 0.92, "fusion_case": "case_1", "ml_label": "Fake"}]),
+            conclusion="Apple has not released an iPhone 20.",
+            sources_json=json.dumps([{"url": "https://www.apple.com/iphone/", "title": "iPhone - Apple"}]),
+        )
+        assert database.get_session_stats(sid)["message_count"] == 1
+        client = TestClient(main.app)
+        assert client.post(f"/api/export/{chat_id}").status_code == 400
+        exp = client.post(f"/api/export/{fact_id}")
+        assert exp.status_code == 200
+        assert "Dual-Encoder" not in exp.text and "fusion_case" not in exp.text and "Case 1" not in exp.text
+        # GET / returns Cache-Control: no-cache and /favicon.ico never 404s
+        home_resp = client.get("/")
+        assert home_resp.status_code == 200
+        assert "no-cache" in (home_resp.headers.get("cache-control") or "")
+        fav_resp = client.get("/favicon.ico")
+        assert fav_resp.status_code in (200, 204)
+        # GET /messages attaches checked_at cleanly
+        msgs_resp = client.get(f"/api/sessions/{sid}/messages")
+        assert msgs_resp.status_code == 200
+        fact_msg = [m for m in msgs_resp.json()["messages"] if m["id"] == fact_id][0]
+        assert isinstance(fact_msg.get("checked_at"), str) and fact_msg["checked_at"]
+
+    def test_frontend_deep_audit_fixes_present(self):
+        with open(os.path.join(PROJECT_ROOT, "frontend", "theme-init.js"), "r", encoding="utf-8") as f:
+            theme_js = f.read()
+        with open(os.path.join(PROJECT_ROOT, "frontend", "script.js"), "r", encoding="utf-8") as f:
+            js = f.read()
+        with open(os.path.join(PROJECT_ROOT, "frontend", "style.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+
+        assert "colorScheme" in theme_js and "colorScheme" in js
+        assert 'case "title_updated":' in js
+        assert "reconcileSessionAfterReconnect" in js
+        assert "disconnectedActiveSessions" in js
+        assert 'c.evidence_origin === "none"' in js
+        assert "parseConfidencePct" in js
+        assert "normalizeVerdict" in js
+        assert "has-progress" in js and ".messages-window.has-progress" in css
+        assert ".session-item:focus-within .session-actions" in css
+        assert "-webkit-backdrop-filter" in css
+        assert "pointer-events: none" in css
+        assert "onclick=" not in js

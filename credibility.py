@@ -24,7 +24,7 @@ import re
 from urllib.parse import urlparse
 
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-_HOST_PORT_RE = re.compile(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+:\d+(?:[/?#]|$)")
+_HOST_PORT_RE = re.compile(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.?:\d+(?:[/?#]|$)")
 
 FACTCHECK_DOMAINS: tuple[str, ...] = (
     "snopes.com",
@@ -42,7 +42,9 @@ FACTCHECK_DOMAINS: tuple[str, ...] = (
 )
 FACTCHECK_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
     ("reuters.com", "/fact-check"),
+    ("reuters.com", "/article/fact-check"),
     ("apnews.com", "/ap-fact-check"),
+    ("apnews.com", "/hub/ap-fact-check"),
 )
 
 AUTHORITATIVE_DOMAINS: frozenset[str] = frozenset(
@@ -65,9 +67,24 @@ AUTHORITATIVE_DOMAINS: frozenset[str] = frozenset(
         "science.org",
         "thelancet.com",
         "nejm.org",
+        "bmj.com",
+        "jamanetwork.com",
+        "mayoclinic.org",
+        "nhs.uk",
+        "europa.eu",
         "un.org",
         "worldbank.org",
         "imf.org",
+        "wikipedia.org",
+        "apple.com",
+        "microsoft.com",
+        "blog.google",
+        "about.google",
+        "research.google",
+        "openai.com",
+        "nvidia.com",
+        "rockstargames.com",
+        "guinnessworldrecords.com",
     )
 )
 
@@ -87,8 +104,14 @@ MAINSTREAM_DOMAINS: frozenset[str] = frozenset(
         "bloomberg.com",
         "forbes.com",
         "timesofindia.indiatimes.com",
+        "economictimes.indiatimes.com",
         "hindustantimes.com",
         "livemint.com",
+        "moneycontrol.com",
+        "indiatoday.in",
+        "news18.com",
+        "ptinews.com",
+        "livelaw.in",
         "scroll.in",
         "theprint.in",
         "thewire.in",
@@ -104,6 +127,31 @@ MAINSTREAM_DOMAINS: frozenset[str] = frozenset(
         "france24.com",
         "abc.net.au",
         "cbc.ca",
+        "usatoday.com",
+        "politico.com",
+        "axios.com",
+        "time.com",
+        "latimes.com",
+        "businessinsider.com",
+        "theverge.com",
+        "techcrunch.com",
+        "arstechnica.com",
+        "wired.com",
+        "macrumors.com",
+        "macworld.com",
+        "9to5mac.com",
+        "cnet.com",
+        "zdnet.com",
+        "gsmarena.com",
+        "engadget.com",
+        "tomsguide.com",
+        "espn.com",
+        "espncricinfo.com",
+        "skysports.com",
+        "ign.com",
+        "gamespot.com",
+        "variety.com",
+        "hollywoodreporter.com",
     )
 )
 
@@ -127,7 +175,118 @@ LOW_CREDIBILITY_OR_SATIRE_DOMAINS: frozenset[str] = frozenset(
     )
 )
 
-OFFICIAL_SUFFIXES: tuple[str, ...] = (".gov", ".gov.in", ".gov.uk", ".edu", ".ac.in", ".ac.uk", ".mil")
+OFFICIAL_SUFFIXES: tuple[str, ...] = (
+    ".gov",
+    ".gov.in",
+    ".gov.uk",
+    ".gov.au",
+    ".edu",
+    ".edu.au",
+    ".ac.in",
+    ".ac.uk",
+    ".nhs.uk",
+    ".nic.in",
+    ".europa.eu",
+    ".mil",
+)
+
+# Normalized publisher display names used when Google News RSS wraps publisher URLs under news.google.com
+_PUBLISHER_NAME_TO_DOMAIN: dict[str, str] = {
+    "reuters": "reuters.com",
+    "associated press": "apnews.com",
+    "ap news": "apnews.com",
+    "afp": "afp.com",
+    "bbc": "bbc.com",
+    "bbc news": "bbc.com",
+    "snopes": "snopes.com",
+    "politifact": "politifact.com",
+    "factcheck.org": "factcheck.org",
+    "full fact": "fullfact.org",
+    "alt news": "altnews.in",
+    "boom": "boomlive.in",
+    "boom live": "boomlive.in",
+    "vishvas news": "vishvasnews.com",
+    "lead stories": "leadstories.com",
+    "factly": "factly.in",
+    "world health organization": "who.int",
+    "cdc": "cdc.gov",
+    "nasa": "nasa.gov",
+    "press information bureau": "pib.gov.in",
+    "pib": "pib.gov.in",
+    "reserve bank of india": "rbi.org.in",
+    "isro": "isro.gov.in",
+    "apple": "apple.com",
+    "apple newsroom": "apple.com",
+    "the guardian": "theguardian.com",
+    "the new york times": "nytimes.com",
+    "new york times": "nytimes.com",
+    "the washington post": "washingtonpost.com",
+    "washington post": "washingtonpost.com",
+    "the hindu": "thehindu.com",
+    "the indian express": "indianexpress.com",
+    "indian express": "indianexpress.com",
+    "ndtv": "ndtv.com",
+    "npr": "npr.org",
+    "al jazeera": "aljazeera.com",
+    "the economist": "economist.com",
+    "the wall street journal": "wsj.com",
+    "wall street journal": "wsj.com",
+    "financial times": "ft.com",
+    "bloomberg": "bloomberg.com",
+    "forbes": "forbes.com",
+    "the times of india": "timesofindia.indiatimes.com",
+    "times of india": "timesofindia.indiatimes.com",
+    "the economic times": "economictimes.indiatimes.com",
+    "economic times": "economictimes.indiatimes.com",
+    "hindustan times": "hindustantimes.com",
+    "mint": "livemint.com",
+    "livemint": "livemint.com",
+    "moneycontrol": "moneycontrol.com",
+    "india today": "indiatoday.in",
+    "news18": "news18.com",
+    "pti": "ptinews.com",
+    "press trust of india": "ptinews.com",
+    "livelaw": "livelaw.in",
+    "cnbc": "cnbc.com",
+    "cnn": "cnn.com",
+    "abc news": "abcnews.go.com",
+    "cbs news": "cbsnews.com",
+    "nbc news": "nbcnews.com",
+    "pbs": "pbs.org",
+    "dw": "dw.com",
+    "deutsche welle": "dw.com",
+    "france 24": "france24.com",
+    "usa today": "usatoday.com",
+    "politico": "politico.com",
+    "axios": "axios.com",
+    "time": "time.com",
+    "business insider": "businessinsider.com",
+    "the verge": "theverge.com",
+    "techcrunch": "techcrunch.com",
+    "ars technica": "arstechnica.com",
+    "wired": "wired.com",
+    "macrumors": "macrumors.com",
+    "macworld": "macworld.com",
+    "9to5mac": "9to5mac.com",
+    "cnet": "cnet.com",
+    "zdnet": "zdnet.com",
+    "gsmarena": "gsmarena.com",
+    "engadget": "engadget.com",
+    "espn": "espn.com",
+    "espncricinfo": "espncricinfo.com",
+    "sky sports": "skysports.com",
+    "ign": "ign.com",
+    "gamespot": "gamespot.com",
+    "variety": "variety.com",
+    "the hollywood reporter": "hollywoodreporter.com",
+    "the onion": "theonion.com",
+    "the babylon bee": "babylonbee.com",
+    "babylon bee": "babylonbee.com",
+    "clickhole": "clickhole.com",
+    "infowars": "infowars.com",
+    "naturalnews": "naturalnews.com",
+    "the beaverton": "thebeaverton.com",
+}
 
 TIER_SCORES: dict[str, float] = {
     "authoritative": 1.0,
@@ -179,6 +338,13 @@ def extract_domain(url: str) -> str:
             return ""
         host = (parsed.hostname or "").lower().strip(".")
     except Exception:
+        return ""
+    if host and not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().strip(".")
+        except UnicodeError:
+            return ""
+    if not host:
         return ""
     changed = True
     while changed:
@@ -352,6 +518,18 @@ def annotate_sources(sources: list[dict]) -> tuple[list[dict], dict]:
         if not isinstance(src, dict):
             continue
         meta = score_domain(src.get("url") or "")
+        if meta["domain"] == "news.google.com" and meta["credibility_tier"] == "unknown":
+            pub_raw = str(src.get("publisher") or "").strip().lower()
+            pub_key = re.sub(r"\s+", " ", pub_raw)
+            mapped_domain = _PUBLISHER_NAME_TO_DOMAIN.get(pub_key)
+            if mapped_domain:
+                pub_meta = score_domain(f"https://{mapped_domain}/")
+                meta = {
+                    "domain": meta["domain"],
+                    "credibility_tier": pub_meta["credibility_tier"],
+                    "credibility_score": pub_meta["credibility_score"],
+                    "is_factchecker": pub_meta["is_factchecker"],
+                }
         enriched = dict(src)
         enriched["domain"] = meta["domain"]
         enriched["credibility_tier"] = meta["credibility_tier"]

@@ -42,8 +42,18 @@ else
     echo "[2/3] Using existing venv (pass --update to reinstall dependencies)."
 fi
 
-FNDS_HOST="${HOST:-127.0.0.1}"
-FNDS_PORT="${PORT:-8000}"
+FNDS_HOST="${HOST:-}"
+FNDS_PORT="${PORT:-}"
+if [ -f ".env" ]; then
+    if [ -z "$FNDS_HOST" ]; then
+        FNDS_HOST="$(grep -E '^HOST=' .env | tail -n 1 | cut -d= -f2- | tr -d '"\r'\'' ' || true)"
+    fi
+    if [ -z "$FNDS_PORT" ]; then
+        FNDS_PORT="$(grep -E '^PORT=' .env | tail -n 1 | cut -d= -f2- | tr -d '"\r'\'' ' || true)"
+    fi
+fi
+FNDS_HOST="${FNDS_HOST:-127.0.0.1}"
+FNDS_PORT="${FNDS_PORT:-8000}"
 
 echo ""
 echo "======================================================================"
