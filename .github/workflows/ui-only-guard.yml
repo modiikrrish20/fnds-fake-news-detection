@@ -1,0 +1,43 @@
+name: UI PR Guard
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  ui-only-check:
+    name: UI PR Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce frontend-only changes for UI collaborators
+        env:
+          PR_ACTOR: ${{ github.actor }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          CHANGED_FILES=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+          if [[ "$PR_ACTOR" != "modiikrrish20" || "$PR_HEAD_REF" == ui-* ]]; then
+            BAD_FILES=$(echo "$CHANGED_FILES" | grep -v '^$' | grep -v '^frontend/' || true)
+            if [[ -n "$BAD_FILES" ]]; then
+              echo "::error::UI pull requests may only modify files inside frontend/. Disallowed files:"
+              echo "$BAD_FILES"
+              exit 1
+            fi
+          fi
+
+      - name: Verify frontend JavaScript syntax
+        run: |
+          node --check frontend/script.js
+          node --check frontend/theme-init.js
